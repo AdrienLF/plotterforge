@@ -56,8 +56,12 @@ test("F2: hiding the only layer disables Export and Plot", async ({ page, reques
   // Close the menu.
   await page.keyboard.press("Escape");
 
-  // Uncheck the layer's visibility checkbox.
-  await page.locator(".layer input[type='checkbox']").first().uncheck();
+  // Hide *every* layer. The project has two — POST /api/image creates a raster
+  // layer before add-layer adds the pathfinding one — so unchecking only the
+  // first (as this test used to) leaves one visible and Plot correctly stays
+  // enabled. hasVisibleLayers is false only when none are visible.
+  const boxes = page.locator(".layer input[type='checkbox']");
+  for (let i = await boxes.count(); i > 0; i--) await boxes.nth(i - 1).uncheck();
 
   // All layers hidden → Export and Plot are now disabled.
   await expect(page.locator('button[title="Plot"]')).toBeDisabled({ timeout: 5_000 });

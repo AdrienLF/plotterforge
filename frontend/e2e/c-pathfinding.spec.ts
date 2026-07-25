@@ -51,10 +51,14 @@ test("C3: switch PFM algorithm reloads schema without losing the layer", async (
   const select = page.locator('select[data-tour="pfm-select"]');
   await select.selectOption(other);
 
-  // Layer still exists after switching.
-  expect(await request.get(`${baseURL}/api/composition`).then(r => r.json())).toMatchObject({
-    composition: { layers: [{ id: layerId }] },
-  });
+  // Layer still exists after switching. Matched by id rather than by asserting
+  // the whole layers array: the project also holds the raster layer that
+  // POST /api/image creates, so an exact-array match fails on an unrelated
+  // layer that has every right to be there.
+  const { composition } = await request
+    .get(`${baseURL}/api/composition`)
+    .then((r) => r.json());
+  expect(composition.layers.some((l: { id: string }) => l.id === layerId)).toBe(true);
 });
 
 // C11: a param combination that produces no geometry surfaces an error state, not a hang.
@@ -194,9 +198,14 @@ test("C12: path-finding editor — first result in ≤ 3 clicks", async ({ page,
   clicks++;
   await expect(page.locator(".status .state")).toHaveText("Ready", { timeout: 60_000 });
 
-  // Verify geometry was produced.
+  // Verify geometry was produced. layers[0] is the raster layer created by the
+  // image upload and carries no SVG, so check the pathfinding layer instead.
   const { composition } = await (await request.get(`${baseURL}/api/composition`)).json();
-  expect(composition.layers[0]?.svg).toMatch(/<(path|circle|line)\b/);
+  const drawn = composition.layers.filter(
+    (l: { kind: string }) => l.kind === "pathfinding",
+  );
+  expect(drawn.length).toBeGreaterThan(0);
+  expect(drawn.at(-1).svg).toMatch(/<(path|circle|line)\b/);
 
   recordPerf({ story: "C12", duration_ms: clicks }); // duration_ms stores click count
   console.log(`[perf] C12: ${clicks} clicks to first rendered result`);

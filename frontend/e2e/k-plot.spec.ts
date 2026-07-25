@@ -33,20 +33,10 @@ test("K2: nearest reordering reduces travel distance vs none", async ({ request,
   ).toBeLessThanOrEqual(estNone.travel_distance_mm);
 });
 
-// K3: Setup tab — paper preset persists to /api/settings.
-test("K3: Setup tab paper preset saves to settings", async ({ page, request, baseURL }) => {
-  await setupPlotProject(request, baseURL!, "E2E K3");
-  await gotoApp(page);
-  await gotoStep(page, "Plot");
-
-  await page.locator(".plotter .tabs button", { hasText: "Setup" }).click();
-  await page.locator("#plotter-paper-preset").selectOption("a4");
-
-  await page.waitForTimeout(500);
-  const settings = await (await request.get(`${baseURL}/api/settings`)).json();
-  expect(settings.paper_width).toBeCloseTo(210, 0);
-  expect(settings.paper_height).toBeCloseTo(297, 0);
-});
+// K3 removed with the Setup tab's paper preset. It asserted that the picker
+// wrote settings.paper_width/paper_height — which it did, and which nothing
+// then read. Page size is set in the Drawing Area panel and verified
+// end-to-end by G7 in g-drawing-area.spec.ts.
 
 // K4: Speed tab — drawing speed persists.
 test("K4: Speed tab saves drawing speed to settings", async ({ page, request, baseURL }) => {
@@ -91,22 +81,9 @@ test("K7: Manual jog and Home emit expected G-code", async ({ page, request, bas
   expect(homeLog.writes).toContain("$H");
 });
 
-// K8: auto-rotate checkbox toggle persists to settings.
-test("K8: auto-rotate checkbox persists to settings", async ({ page, request, baseURL }) => {
-  await setupPlotProject(request, baseURL!, "E2E K8");
-  await gotoApp(page);
-  await gotoStep(page, "Plot");
-
-  await page.locator(".plotter .tabs button", { hasText: "Advanced" }).click();
-
-  const checkbox = page.locator("#plotter-auto-rotate");
-  const before = await checkbox.isChecked();
-  if (before) await checkbox.uncheck(); else await checkbox.check();
-
-  await page.waitForTimeout(500);
-  const settings = await (await request.get(`${baseURL}/api/settings`)).json();
-  expect(settings.auto_rotate).toBe(!before);
-});
+// K8 removed with the "Auto-rotate SVG" checkbox. The test passed — the value
+// really did persist to /api/settings — but nothing ever read it back, so it
+// verified a control that had no effect on any output.
 
 // K9 [P]: path-reorder estimate latency for a large drawing.
 test("K9: nearest-neighbour reorder estimate latency", async ({ request, baseURL, recordPerf }) => {

@@ -42,8 +42,10 @@ test("M1: multi-layer artwork — import, 2 PF layers, pens, export SVG", async 
 
   await gotoApp(page);
 
-  // Both layers visible in the Composition panel.
-  await expect(page.locator(".layer")).toHaveCount(2, { timeout: 10_000 });
+  // Three rows: the raster layer the image upload creates, plus the two
+  // path-finding layers this journey adds. (Was 2, from before image upload
+  // produced a layer of its own.)
+  await expect(page.locator(".layer")).toHaveCount(3, { timeout: 10_000 });
 
   // Load a pen library via UI.
   const { libraries } = await (await request.get(`${baseURL}/api/pens`)).json();

@@ -115,8 +115,10 @@ test("J4: hidden-only composition disables Export SVG in the UI", async ({ page,
   await expect(page.getByRole("button", { name: "Export SVG" })).toBeEnabled();
   await page.keyboard.press("Escape");
 
-  // Hide the layer.
-  await page.locator(".layer input[type='checkbox']").first().uncheck();
+  // Hide every layer — the project has two (the image upload creates a raster
+  // layer of its own), and Export is disabled only when none are visible.
+  const boxes = page.locator(".layer input[type='checkbox']");
+  for (let i = await boxes.count(); i > 0; i--) await boxes.nth(i - 1).uncheck();
 
   // Export should now be disabled (hasVisibleLayers = false).
   await expect(page.locator('button[title="Plot"]')).toBeDisabled({ timeout: 5_000 });

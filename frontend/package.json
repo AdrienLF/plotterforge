@@ -8,6 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "check": "svelte-check --tsconfig ./tsconfig.json",
+    "test": "tsx scripts/run-unit-tests.mjs",
     "e2e": "playwright test",
     "e2e:ui": "playwright test --ui",
     "perf:e2e": "playwright test e2e/perf-pfm.spec.ts e2e/perf-browser.spec.ts"
@@ -17,6 +18,7 @@
     "@sveltejs/vite-plugin-svelte": "^5.0.3",
     "svelte": "^5.20.0",
     "svelte-check": "^4.1.4",
+    "tsx": "^4.23.1",
     "typescript": "^5.7.3",
     "vite": "^6.1.0"
   }

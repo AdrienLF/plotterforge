@@ -86,15 +86,23 @@ test("G5: switching page preset preserves existing layers", async ({ page, reque
     data: { pfm_id: "spiral", params: {} },
   });
 
+  // Two layers exist here, not one: POST /api/image creates a raster layer of
+  // its own, then add-layer adds the pathfinding layer. This test used to
+  // hard-code `toBe(1)` from before raster layers existed, which made it fail
+  // for a reason unrelated to what it is checking. Compare against the actual
+  // starting count — "preserves existing layers" is the property that matters.
+  const before = (
+    await (await request.get(`${baseURL}/api/composition`)).json()
+  ).composition.layers.length;
+
   await gotoApp(page);
   await page.getByRole("button", { name: "Drawing Area" }).click();
   await page.locator('select:has(option[value="A4"])').selectOption("A5");
   await page.waitForTimeout(300);
 
-  // Layer count must not change after a preset switch.
   const { composition } = await (await request.get(`${baseURL}/api/composition`)).json();
-  expect(composition.layers.length).toBe(1);
-  expect(composition.layers[0].id).toBe(layerId);
+  expect(composition.layers.length).toBe(before);
+  expect(composition.layers.some((l: { id: string }) => l.id === layerId)).toBe(true);
 });
 
 // G6: custom number steppers reserve space for slim controls and expose the
@@ -124,4 +132,61 @@ test("G6: number fields use readable custom steppers", async ({ page, request, b
     const { area } = await (await request.get(`${baseURL}/api/area`)).json();
     return area.pad_left;
   }).toBe(1);
+});
+
+// G7: the page the user picks is the page that gets exported.
+//
+// Before page unification the Drawing Area preset only drove generation
+// sizing: composition.page was never written by anything and stayed at its A3
+// default, so the viewport and the exported SVG ignored the choice entirely.
+// Picking A4 here must move all three together.
+test("G7: drawing area preset drives composition page and export size", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  await freshProject(request, baseURL!, "E2E G7");
+  // Export needs something visible to draw, so give the project a real layer.
+  await request.post(`${baseURL}/api/image`, {
+    multipart: {
+      file: {
+        name: "sample.png",
+        mimeType: "image/png",
+        buffer: readFileSync(join(ASSETS, "sample.png")),
+      },
+    },
+  });
+  const add = await (
+    await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })
+  ).json();
+  const layerId: string = add.composition.layers.at(-1).id;
+  await request.post(
+    `${baseURL}/api/composition/layers/${layerId}/pathfinding/generate`,
+    { data: { pfm_id: "spiral", params: {} } },
+  );
+
+  await gotoApp(page);
+  await page.getByRole("button", { name: "Drawing Area" }).click();
+
+  const { presets } = await (await request.get(`${baseURL}/api/area`)).json();
+  const [a4w, a4h] = presets["A4"] as [number, number];
+
+  await page.locator('select:has(option[value="A4"])').selectOption("A4");
+
+  // The composition page follows the drawing area.
+  await expect
+    .poll(async () => {
+      const { composition } = await (
+        await request.get(`${baseURL}/api/composition`)
+      ).json();
+      return [Math.round(composition.page.width), Math.round(composition.page.height)];
+    })
+    .toEqual([Math.round(a4w), Math.round(a4h)]);
+
+  // And so does the exported document — the half that used to stay at A3.
+  const exported = await request.get(`${baseURL}/api/export`);
+  expect(exported.ok(), "export should succeed").toBeTruthy();
+  const svg = await exported.text();
+  expect(svg).toContain(`width="${a4w}mm"`);
+  expect(svg).toContain(`height="${a4h}mm"`);
 });

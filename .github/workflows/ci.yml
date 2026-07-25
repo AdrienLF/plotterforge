@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Fast correctness gate. Everything here must stay green — this is the job
+  # that should block a merge. Before this existed the only workflow was
+  # performance profiling, which never ran pytest at all.
+  correctness:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: uv sync --frozen --group dev
+      - name: Backend tests
+        run: uv run --frozen pytest -q
+
+      - run: npm ci
+        working-directory: frontend
+      - name: Frontend types
+        run: npm run check
+        working-directory: frontend
+      - name: Frontend unit tests
+        run: npm test
+        working-directory: frontend
+
+  # End-to-end suite — a required gate. Six specs (C3, C12, F2, G5, J4, M1)
+  # failed on main until they were fixed: all were stale assertions written
+  # before POST /api/image created a raster layer of its own, so a project that
+  # legitimately holds two layers looked wrong to tests expecting one. E5 is
+  # quarantined with test.fixme (genuinely flaky, see the note on it).
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: uv sync --frozen --group dev
+      - run: npm ci
+        working-directory: frontend
+      - run: npx playwright install --with-deps chromium
+        working-directory: frontend
+      - name: End-to-end
+        run: npm run e2e
+        working-directory: frontend
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: playwright-report
+          path: frontend/playwright-report
+          retention-days: 14
