@@ -19,6 +19,7 @@ from web.session import SESSION
 
 from integrations.sam2 import LocalSam2Adapter
 from plotter import grbl as _grbl, paths as _paths
+from plotter.jobs import PlotJobStore
 
 from engine import accel, fields, svg_io
 from engine.canvas import DrawingArea, AREA_PRESETS
@@ -759,43 +760,6 @@ def _plot_progress_payload(done_segments, total_segments, done_shapes, total_sha
 
 # ── Persistent plot jobs / resume checkpoints ────────────────────────────────
 
-def _now_ms():
-    return int(time.time() * 1000)
-
-def _plot_job_svg_bytes(job):
-    return base64.b64decode(job.get('svg_b64', '').encode('ascii'))
-
-def _save_plot_job(job):
-    job['updated_at'] = _now_ms()
-    tmp = PLOT_JOB_PATH.with_suffix(PLOT_JOB_PATH.suffix + '.tmp')
-    tmp.write_text(json.dumps(job, indent=2))
-    # ponytail: Windows raises PermissionError (WinError 5) on rapid renames when
-    # an AV/indexer or concurrent reader briefly holds the target; retry ~200ms so
-    # a single transient lock can't abort a plot mid-job.
-    for attempt in range(10):
-        try:
-            tmp.replace(PLOT_JOB_PATH)
-            break
-        except PermissionError:
-            if attempt == 9:
-                raise
-            time.sleep(0.02)
-    return job
-
-def _load_plot_job():
-    if not PLOT_JOB_PATH.exists():
-        return None
-    try:
-        return json.loads(PLOT_JOB_PATH.read_text())
-    except Exception:
-        return None
-
-def _delete_plot_job():
-    try:
-        PLOT_JOB_PATH.unlink()
-    except FileNotFoundError:
-        pass
-
 def _pen_order():
     """Enabled pens in list order, as (name, colour) — the multi-pen plot order."""
     try:
@@ -809,42 +773,6 @@ def _split_svg_pens(svg_bytes):
     Returns ``svg_io.split_svg_by_pen``'s list (0/1 entry → not a multi-pen job)."""
     return svg_io.split_svg_by_pen(svg_bytes, _pen_order())
 
-def _create_plot_job(svg_bytes, settings, placement):
-    now = _now_ms()
-    copies = max(1, int((settings or {}).get('copies', 1) or 1))
-    split = _split_svg_pens(svg_bytes)
-    job = {
-        'id': uuid.uuid4().hex,
-        'created_at': now,
-        'updated_at': now,
-        'status': 'queued',
-        'svg_b64': base64.b64encode(svg_bytes).decode('ascii'),
-        'settings': dict(settings or {}),
-        'placement': {
-            'x': float((placement or {}).get('x', 0)),
-            'y': float((placement or {}).get('y', 0)),
-        },
-        'copies': copies,
-        'total_paths': 0,
-        'total_shapes': 0,
-        'total_segments': 0,
-        'next_copy': 0,
-        'next_pen': 0,
-        'next_path': 0,
-        'completed_shapes': 0,
-        'completed_segments': 0,
-    }
-    if len(split) > 1:
-        # Pen list + order is frozen into the job so resume re-splits identically
-        # even if the drawing set changes meanwhile.
-        job['pens'] = [{'name': p['name'], 'colour': p['colour'], 'shapes': p['shapes']}
-                       for p in split]
-    return _save_plot_job(job)
-
-def _checkpoint_plot_job(job, **updates):
-    job.update(updates)
-    return _save_plot_job(job)
-
 def _plot_thread_alive():
     return bool(_plot_thread and _plot_thread.is_alive())
 
@@ -854,48 +782,42 @@ def _set_plot_thread(thread):
     _plot_thread = thread
 
 
+_plot_jobs = PlotJobStore(
+    path=lambda: PLOT_JOB_PATH,
+    split_svg_pens=_split_svg_pens,
+    thread_alive=_plot_thread_alive,
+)
+
+
+def _plot_job_svg_bytes(job):
+    return _plot_jobs.svg_bytes(job)
+
+
+def _save_plot_job(job):
+    return _plot_jobs.save(job)
+
+
+def _load_plot_job():
+    return _plot_jobs.load()
+
+
+def _delete_plot_job():
+    return _plot_jobs.delete()
+
+
+def _create_plot_job(svg_bytes, settings, placement):
+    return _plot_jobs.create(svg_bytes, settings, placement)
+
+
+def _checkpoint_plot_job(job, **updates):
+    return _plot_jobs.checkpoint(job, **updates)
+
+
 def _normalised_plot_job(job):
-    if not job:
-        return None
-    if job.get('status') == 'running' and not _plot_thread_alive():
-        job['status'] = 'crashed'
-        _save_plot_job(job)
-    return job
+    return _plot_jobs.normalise(job)
 
 def _plot_job_public(job):
-    job = _normalised_plot_job(job)
-    if not job:
-        return {'exists': False, 'resumable': False}
-
-    total_shapes = max(0, int(job.get('total_shapes', 0) or 0))
-    total_segments = max(0, int(job.get('total_segments', 0) or 0))
-    completed_shapes = min(total_shapes, max(0, int(job.get('completed_shapes', 0) or 0)))
-    completed_segments = min(total_segments, max(0, int(job.get('completed_segments', 0) or 0)))
-    status = job.get('status', 'unknown')
-    resumable = status in {'queued', 'running', 'stopped', 'error', 'crashed'} and (
-        total_shapes == 0 or completed_shapes < total_shapes
-    )
-    return {
-        'exists': True,
-        'id': job.get('id'),
-        'created_at': job.get('created_at'),
-        'updated_at': job.get('updated_at'),
-        'status': status,
-        'resumable': resumable,
-        'copies': int(job.get('copies', 1) or 1),
-        'next_copy': int(job.get('next_copy', 0) or 0),
-        'next_pen': int(job.get('next_pen', 0) or 0),
-        'next_path': int(job.get('next_path', 0) or 0),
-        'pens': job.get('pens') or None,
-        'total_paths': int(job.get('total_paths', 0) or 0),
-        'total_shapes': total_shapes,
-        'total_segments': total_segments,
-        'completed_shapes': completed_shapes,
-        'completed_segments': completed_segments,
-        'shapes_remaining': max(0, total_shapes - completed_shapes),
-        'segments_remaining': max(0, total_segments - completed_segments),
-        'progress_fraction': round((completed_segments / total_segments) if total_segments else 0.0, 4),
-    }
+    return _plot_jobs.public(job)
 
 # ── Plotter driver ────────────────────────────────────────────────────────────
 
