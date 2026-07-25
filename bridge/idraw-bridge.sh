@@ -9,7 +9,7 @@
 # Run manually for testing, or let the LaunchAgent (com.idraw.bridge.plist) run
 # it automatically.
 
-PI_HOST=100.92.241.24   # pi-atelier Tailscale IP
+PI_HOST=${PI_HOST:-plotter.local}   # override: PI_HOST=<tailscale-ip-or-host> ./idraw-bridge.sh
 PI_PORT=4000
 LINK="$HOME/.idraw-tty"
 

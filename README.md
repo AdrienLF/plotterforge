@@ -90,8 +90,10 @@ built into the app and opens from inside it.
   fully testable.
 - `frontend/` — a Svelte 5 single-page app. `npm run build` writes to
   `web/static/app`, which is committed so end users skip the JS toolchain.
-- `web/server.py` — Flask API plus the plotter driver. Serves the SPA, runs the
-  engine, streams plot progress, talks Grbl over serial.
+- `plotter/` — the plotter side: SVG flattening, path ordering and travel
+  estimates. Pure geometry, no Flask, so profiling and scripts can import it.
+- `web/server.py` — Flask API plus the Grbl driver. Serves the SPA, runs the
+  engine, streams plot progress, talks to the machine over serial.
 
 Style controls are declared as typed schemas in `engine/params.py`, and the
 manual's parameter reference is generated from them. See
@@ -177,7 +179,7 @@ if it's there).
 
 ```sh
 # Backend tests
-uv run --no-sync python -m pytest
+uv run --no-sync pytest
 
 # Frontend dev server with hot reload (proxies /api to Flask on :7438)
 cd frontend && npm run dev
@@ -211,15 +213,16 @@ the serial port while running, so stop it before plotting from PlotterForge.
 ```
 engine/        Conversion engine: styles, samplers, pens, drawing area,
                version control, GPU/CPU backend, SVG output
+plotter/       Plotter side: SVG → polylines, path ordering, travel estimates
+integrations/  Third-party adapters (SAM2 segmentation)
 frontend/      Svelte 5 SPA; `npm run build` → web/static/app
-web/           Flask API + plotter driver
+web/           Flask API + Grbl driver
 docs/          Developer docs: Cavalry guide, profiling, roadmap, design notes
 tests/         Backend test suite (pytest)
 tools/         Repo-local entry points (docs generator/checker)
 profiling/     Deterministic performance profiling suite
 bridge/        Wireless serial bridge: plot from Mac Inkscape via a Pi
 cavalry/       Cavalry UI script for live capture + tessellation baking
-legacy/        Original single-image desktop GUI (see legacy/README.md)
 pyproject.toml uv manifest (engine + web deps; cuda/mps + sam2 extras)
 uv.lock        locked dependency tree
 ```
