@@ -20,6 +20,7 @@ from web.session import SESSION
 from integrations.sam2 import LocalSam2Adapter
 from plotter import grbl as _grbl, paths as _paths
 from plotter.jobs import PlotJobStore
+from plotter.worker import PlotWorker, PlotWorkerDeps
 
 from engine import accel, fields, svg_io
 from engine.canvas import DrawingArea, AREA_PRESETS
@@ -729,35 +730,6 @@ def _estimate_polylines(polylines, settings):
         },
     }
 
-def _plot_progress_payload(done_segments, total_segments, done_shapes, total_shapes,
-                           started_at, now=None, estimated_seconds=None):
-    now = time.time() if now is None else now
-    elapsed = max(0.0, float(now) - float(started_at))
-    total_segments = max(0, int(total_segments or 0))
-    done_segments = min(total_segments, max(0, int(done_segments or 0)))
-    total_shapes = max(0, int(total_shapes or 0))
-    done_shapes = min(total_shapes, max(0, int(done_shapes or 0)))
-    fraction = (done_segments / total_segments) if total_segments else 0.0
-
-    remaining = None
-    if total_segments:
-        if done_segments > 0:
-            remaining = elapsed * (total_segments - done_segments) / done_segments
-        elif estimated_seconds is not None:
-            remaining = max(0.0, float(estimated_seconds) - elapsed)
-
-    return {
-        'done': done_segments,
-        'total': total_segments,
-        'segments_remaining': total_segments - done_segments,
-        'shapes_done': done_shapes,
-        'shapes_total': total_shapes,
-        'shapes_remaining': total_shapes - done_shapes,
-        'elapsed_seconds': round(elapsed, 3),
-        'remaining_seconds': round(remaining, 3) if remaining is not None else None,
-        'progress_fraction': round(fraction, 4),
-    }
-
 # ── Persistent plot jobs / resume checkpoints ────────────────────────────────
 
 def _pen_order():
@@ -844,383 +816,53 @@ def PlotterConn(port, settings):
     )
 
 
-# ── Plot worker ───────────────────────────────────────────────────────────────
+# ── Plot worker compatibility surface ────────────────────────────────────────
+
+_plot_worker_service = PlotWorker(
+    PlotWorkerDeps(
+        default_settings=lambda: cfg.copy(),
+        job_svg_bytes=lambda job: _plot_job_svg_bytes(job),
+        checkpoint=lambda job, **updates: _checkpoint_plot_job(job, **updates),
+        emit=lambda event, **payload: emit(event, **payload),
+        resolve_polylines=lambda *args, **kwargs: _resolve_polylines(
+            *args, **kwargs
+        ),
+        placed_polylines=lambda *args, **kwargs: _placed_polylines(
+            *args, **kwargs
+        ),
+        estimate_polylines=lambda polylines, settings: _estimate_polylines(
+            polylines, settings
+        ),
+        open_plotter=lambda port, settings: PlotterConn(port, settings),
+        stop_event=_stop_event,
+        pen_change_event=_pen_change_event,
+        split_svg_pens=lambda svg, order: svg_io.split_svg_by_pen(svg, order),
+        wide_event=lambda event, request_id: WideEvent(event, request_id),
+        wait_pen_change=lambda *args, **kwargs: _wait_pen_change(
+            *args, **kwargs
+        ),
+    )
+)
+
 
 def _plot_worker(job, request_id=None):
-    if job.get('pens') and len(job['pens']) > 1:
-        return _plot_worker_multipen(job, request_id)
-    plotter = None
-    done = 0
-    w = WideEvent('worker.plot', request_id)
-    w.set(resumed=bool(job.get('next_path') or job.get('next_copy')))
-    try:
-        svg_bytes = _plot_job_svg_bytes(job)
-        settings = job.get('settings') or cfg.copy()
-        placement = job.get('placement') or {'x': 0.0, 'y': 0.0}
-        w.set(port=settings.get('port'))
-        _checkpoint_plot_job(job, status='running')
-
-        emit('state', state='parsing')
-        emit('log', msg='Parsing SVG…')
-
-        def on_parse_progress(done, total):
-            emit('progress', done=done, total=total)
-
-        polylines = _resolve_polylines(svg_bytes, settings, placement,
-                                       on_progress=on_parse_progress)
-        if not polylines:
-            _checkpoint_plot_job(job, status='error', error='No paths found in SVG.')
-            emit('state', state='error')
-            emit('error', msg='No paths found in SVG.')
-            w.emit('error', level=logging.ERROR, error='No paths found in SVG.')
-            return
-
-        # Claim the port only once there is something to draw. Parsing a complex
-        # drawing takes minutes, and holding an idle connection across it locks
-        # out /api/manual for no reason — and, on the no-paths path above, used
-        # to open and home the plotter just to close it again. Matches the
-        # ordering _plot_worker_multipen already uses.
-        emit('state', state='homing')
-        plotter = PlotterConn(settings['port'], settings)
-        emit('log', msg='Homing…')
-        plotter.home()
-        plotter.init()
-        plotter.pen_up()
-        emit('log', msg='Homed.')
-
-        copies = max(1, int(settings.get('copies', 1) or 1))
-        segments_by_path = [max(0, len(poly) - 1) for poly in polylines]
-        prefix_segments = [0]
-        for count in segments_by_path:
-            prefix_segments.append(prefix_segments[-1] + count)
-        total_per_copy = sum(len(p) - 1 for p in polylines)
-        total = total_per_copy * copies
-        total_shapes = len(polylines) * copies
-        estimate = _estimate_polylines(polylines, settings)
-        estimated_seconds = estimate.get('estimated_seconds')
-        started_at = time.time()
-        total_paths = len(polylines)
-        w.set(copies=copies, paths=total_paths, shapes=total_shapes,
-              segments=total, est_seconds=estimated_seconds)
-        start_copy = max(0, min(copies, int(job.get('next_copy', 0) or 0)))
-        start_path = max(0, int(job.get('next_path', 0) or 0))
-        if total_paths and start_path >= total_paths:
-            start_copy = min(copies, start_copy + start_path // total_paths)
-            start_path = start_path % total_paths
-        if start_copy >= copies:
-            start_path = 0
-        done_shapes = min(total_shapes, start_copy * total_paths + start_path)
-        done = min(total, start_copy * total_per_copy + prefix_segments[start_path])
-
-        _checkpoint_plot_job(
-            job,
-            status='running',
-            copies=copies,
-            total_paths=total_paths,
-            total_shapes=total_shapes,
-            total_segments=total,
-            next_copy=start_copy,
-            next_path=start_path,
-            completed_shapes=done_shapes,
-            completed_segments=done,
-        )
-
-        emit('state', state='plotting', total=total, done=done,
-             shapes_total=total_shapes, shapes_done=done_shapes,
-             estimated_seconds=estimated_seconds)
-        emit('progress', phase='plotting',
-             **_plot_progress_payload(done, total, done_shapes, total_shapes,
-                                      started_at, estimated_seconds=estimated_seconds))
-        if done_shapes:
-            emit('log', msg=f'Resuming at copy {start_copy + 1}, path {start_path + 1}.')
-        emit('log', msg=f'Plotting {len(polylines)} paths, {total_per_copy} segments per copy…')
-
-        for copy_i in range(start_copy, copies):
-            if _stop_event.is_set():
-                raise RuntimeError('__stopped__')
-            path_start = start_path if copy_i == start_copy else 0
-            if copy_i > 0 and path_start == 0:
-                delay = settings.get('page_delay', 15)
-                emit('log', msg=f'Waiting {delay}s before copy {copy_i + 1}…')
-                for _ in range(delay * 10):
-                    if _stop_event.is_set():
-                        raise RuntimeError('__stopped__')
-                    time.sleep(0.1)
-
-            for path_i, poly in enumerate(polylines[path_start:], start=path_start):
-                if _stop_event.is_set():
-                    raise RuntimeError('__stopped__')
-                plotter.move(poly[0][0], poly[0][1])
-                plotter.pen_down()
-                arc = getattr(poly, 'arc', None)
-                if arc is not None:
-                    # one native G2 instead of len(poly)-1 straight segments
-                    plotter.arc(arc['cx'], arc['cy'], arc['r'])
-                    done += max(0, len(poly) - 1)
-                    emit('progress', phase='plotting',
-                         **_plot_progress_payload(done, total, done_shapes, total_shapes,
-                                                  started_at, estimated_seconds=estimated_seconds))
-                else:
-                    for pt in poly[1:]:
-                        if _stop_event.is_set():
-                            raise RuntimeError('__stopped__')
-                        plotter.draw(pt[0], pt[1])
-                        done += 1
-                        if done % 25 == 0:
-                            emit('progress', phase='plotting',
-                                 **_plot_progress_payload(done, total, done_shapes, total_shapes,
-                                                          started_at, estimated_seconds=estimated_seconds))
-                plotter.pen_up()
-                next_copy = copy_i
-                next_path = path_i + 1
-                if next_path >= total_paths:
-                    next_copy += 1
-                    next_path = 0
-                done_shapes = min(total_shapes, next_copy * total_paths + next_path)
-                done = min(total, next_copy * total_per_copy + prefix_segments[next_path])
-                _checkpoint_plot_job(
-                    job,
-                    status='running',
-                    next_copy=next_copy,
-                    next_path=next_path,
-                    completed_shapes=done_shapes,
-                    completed_segments=done,
-                )
-                emit('progress', phase='plotting',
-                     **_plot_progress_payload(done, total, done_shapes, total_shapes,
-                                              started_at, estimated_seconds=estimated_seconds))
-
-        plotter.pen_up()
-        emit('log', msg='Returning home…')
-        plotter.move(0, 0)
-        _checkpoint_plot_job(
-            job,
-            status='done',
-            next_copy=copies,
-            next_path=0,
-            completed_shapes=total_shapes,
-            completed_segments=total,
-        )
-        emit('state', state='done')
-        emit('progress', phase='plotting',
-             **_plot_progress_payload(total, total, total_shapes, total_shapes,
-                                      started_at, estimated_seconds=estimated_seconds))
-        emit('log', msg='Done!')
-        w.emit('success', done_segments=total)
-
-    except Exception as exc:
-        if _stop_event.is_set() or '__stopped__' in str(exc):
-            if job:
-                _checkpoint_plot_job(job, status='stopped')
-            emit('state', state='idle')
-            emit('log', msg='Stopped.')
-            w.emit('stopped', done_segments=done)
-        else:
-            if job:
-                _checkpoint_plot_job(job, status='error', error=str(exc))
-            emit('state', state='error')
-            emit('error', msg=str(exc))
-            w.emit('error', level=logging.ERROR, error=str(exc), done_segments=done)
-    finally:
-        if plotter:
-            plotter.close()
+    return _plot_worker_service.run(job, request_id)
 
 
 def _wait_pen_change(part, pen_i, pen_total, copy_i, copies, reason):
-    """Block until the operator confirms the pen swap (or stops). Emits a
-    'pen_change' state the UI turns into a modal."""
-    _pen_change_event.clear()
-    emit('state', state='pen_change', name=part['name'], colour=part['colour'],
-         pen_index=pen_i, pen_total=pen_total, copy_index=copy_i, copies=copies,
-         reason=reason)
-    emit('log', msg=f"Load pen {part['name']} (pen {pen_i + 1} of {pen_total})"
-                    + (f", new sheet for copy {copy_i + 1}" if reason == 'new_sheet' else '')
-                    + '…')
-    while not _pen_change_event.is_set():
-        if _stop_event.is_set():
-            raise RuntimeError('__stopped__')
-        _pen_change_event.wait(0.1)
+    return _plot_worker_service.wait_for_pen_change(
+        part,
+        pen_i,
+        pen_total,
+        copy_i,
+        copies,
+        reason,
+    )
 
 
 def _plot_worker_multipen(job, request_id=None):
-    """Plot a multi-pen drawing one pen at a time: re-home before each pen, and
-    block on a change-pen prompt between pens. Nesting is all-pens-per-copy
-    (finish a copy across its pens, swapping between each, then the next copy)."""
-    plotter = None
-    done = 0
-    w = WideEvent('worker.plot', request_id)
-    resumed = bool(job.get('next_path') or job.get('next_pen') or job.get('next_copy'))
-    w.set(resumed=resumed, multipen=True)
-    try:
-        svg_bytes = _plot_job_svg_bytes(job)
-        settings = job.get('settings') or cfg.copy()
-        placement = job.get('placement') or {'x': 0.0, 'y': 0.0}
-        w.set(port=settings.get('port'))
-        _checkpoint_plot_job(job, status='running')
+    return _plot_worker_service.run_multipen(job, request_id)
 
-        emit('state', state='parsing')
-        emit('log', msg='Parsing SVG per pen…')
-        order = [(p['name'], p.get('colour', '#000000')) for p in job['pens']]
-        parts = svg_io.split_svg_by_pen(svg_bytes, order)
-        if len(parts) <= 1:
-            # SVG no longer splits (drawing changed) — fall back to single-pen.
-            job.pop('pens', None)
-            return _plot_worker(job, request_id)
-
-        pen_total = len(parts)
-        pen_polys = []
-        for part in parts:
-            if _stop_event.is_set():
-                raise RuntimeError('__stopped__')
-            pen_polys.append(_placed_polylines(
-                part['svg'].encode('utf-8'), settings, placement=placement))
-        pen_seg = [sum(max(0, len(p) - 1) for p in polys) for polys in pen_polys]
-        pen_paths = [len(polys) for polys in pen_polys]
-
-        copies = max(1, int(settings.get('copies', 1) or 1))
-        per_copy_paths = sum(pen_paths)
-        per_copy_segments = sum(pen_seg)
-        total_paths = per_copy_paths * copies
-        total = per_copy_segments * copies
-        total_shapes = total_paths
-
-        all_polys = [p for polys in pen_polys for p in polys]
-        if not all_polys:
-            _checkpoint_plot_job(job, status='error', error='No paths found in SVG.')
-            emit('state', state='error')
-            emit('error', msg='No paths found in SVG.')
-            w.emit('error', level=logging.ERROR, error='No paths found in SVG.')
-            return
-        estimated_seconds = _estimate_polylines(all_polys, settings).get('estimated_seconds')
-
-        def completed_at(copy_i, pen_i, path_i):
-            shapes = copy_i * per_copy_paths + sum(pen_paths[:pen_i]) + path_i
-            segs = (copy_i * per_copy_segments + sum(pen_seg[:pen_i])
-                    + sum(max(0, len(p) - 1) for p in pen_polys[pen_i][:path_i]))
-            return min(total_shapes, shapes), min(total, segs)
-
-        start_copy = max(0, min(copies, int(job.get('next_copy', 0) or 0)))
-        start_pen = max(0, min(pen_total - 1, int(job.get('next_pen', 0) or 0)))
-        start_path = max(0, int(job.get('next_path', 0) or 0))
-        if start_copy >= copies:
-            start_pen, start_path = 0, 0
-            done_shapes, done = total_shapes, total
-        else:
-            done_shapes, done = completed_at(start_copy, start_pen, start_path)
-
-        started_at = time.time()
-        w.set(copies=copies, paths=total_paths, shapes=total_shapes,
-              segments=total, est_seconds=estimated_seconds, pens=pen_total)
-
-        _checkpoint_plot_job(
-            job, status='running', copies=copies, total_paths=total_paths,
-            total_shapes=total_shapes, total_segments=total,
-            next_copy=start_copy, next_pen=start_pen, next_path=start_path,
-            completed_shapes=done_shapes, completed_segments=done)
-
-        emit('state', state='plotting', total=total, done=done,
-             shapes_total=total_shapes, shapes_done=done_shapes,
-             estimated_seconds=estimated_seconds)
-        emit('progress', phase='plotting',
-             **_plot_progress_payload(done, total, done_shapes, total_shapes,
-                                      started_at, estimated_seconds=estimated_seconds))
-        emit('log', msg=f'Plotting {pen_total} pens, {total_paths} paths…')
-
-        plotter = PlotterConn(settings['port'], settings)
-        first_action = True
-        for copy_i in range(start_copy, copies):
-            if _stop_event.is_set():
-                raise RuntimeError('__stopped__')
-            pen_start = start_pen if copy_i == start_copy else 0
-            for pen_i in range(pen_start, pen_total):
-                if _stop_event.is_set():
-                    raise RuntimeError('__stopped__')
-                path_start = (start_path if (copy_i == start_copy and pen_i == pen_start)
-                              else 0)
-                # Prompt before every pen except the first drawn action of a fresh
-                # job. On resume the loaded pen is unknown, so prompt then too.
-                if not (first_action and not resumed):
-                    reason = 'new_sheet' if (pen_i == 0 and copy_i > 0) else 'swap'
-                    _wait_pen_change(parts[pen_i], pen_i, pen_total, copy_i, copies, reason)
-                first_action = False
-
-                emit('state', state='homing')
-                emit('log', msg=f"Homing for pen {parts[pen_i]['name']}…")
-                plotter.home()
-                plotter.init()
-                plotter.pen_up()
-                emit('state', state='plotting')
-
-                polys = pen_polys[pen_i]
-                for path_i in range(path_start, len(polys)):
-                    if _stop_event.is_set():
-                        raise RuntimeError('__stopped__')
-                    poly = polys[path_i]
-                    plotter.move(poly[0][0], poly[0][1])
-                    plotter.pen_down()
-                    arc = getattr(poly, 'arc', None)
-                    if arc is not None:
-                        plotter.arc(arc['cx'], arc['cy'], arc['r'])
-                        done += max(0, len(poly) - 1)
-                        emit('progress', phase='plotting',
-                             **_plot_progress_payload(done, total, done_shapes, total_shapes,
-                                                      started_at, estimated_seconds=estimated_seconds))
-                    else:
-                        for pt in poly[1:]:
-                            if _stop_event.is_set():
-                                raise RuntimeError('__stopped__')
-                            plotter.draw(pt[0], pt[1])
-                            done += 1
-                            if done % 25 == 0:
-                                emit('progress', phase='plotting',
-                                     **_plot_progress_payload(done, total, done_shapes,
-                                                              total_shapes, started_at,
-                                                              estimated_seconds=estimated_seconds))
-                    plotter.pen_up()
-                    # Advance the (copy, pen, path) cursor to the next position.
-                    ncopy, npen, npath = copy_i, pen_i, path_i + 1
-                    if npath >= pen_paths[pen_i]:
-                        npath, npen = 0, pen_i + 1
-                        if npen >= pen_total:
-                            npen, ncopy = 0, copy_i + 1
-                    done_shapes, done = completed_at(ncopy, npen, npath)
-                    _checkpoint_plot_job(
-                        job, status='running', next_copy=ncopy, next_pen=npen,
-                        next_path=npath, completed_shapes=done_shapes,
-                        completed_segments=done)
-                    emit('progress', phase='plotting',
-                         **_plot_progress_payload(done, total, done_shapes, total_shapes,
-                                                  started_at, estimated_seconds=estimated_seconds))
-
-        plotter.pen_up()
-        emit('log', msg='Returning home…')
-        plotter.move(0, 0)
-        _checkpoint_plot_job(job, status='done', next_copy=copies, next_pen=0,
-                             next_path=0, completed_shapes=total_shapes,
-                             completed_segments=total)
-        emit('state', state='done')
-        emit('progress', phase='plotting',
-             **_plot_progress_payload(total, total, total_shapes, total_shapes,
-                                      started_at, estimated_seconds=estimated_seconds))
-        emit('log', msg='Done!')
-        w.emit('success', done_segments=total)
-
-    except Exception as exc:
-        if _stop_event.is_set() or '__stopped__' in str(exc):
-            if job:
-                _checkpoint_plot_job(job, status='stopped')
-            emit('state', state='idle')
-            emit('log', msg='Stopped.')
-            w.emit('stopped', done_segments=done)
-        else:
-            if job:
-                _checkpoint_plot_job(job, status='error', error=str(exc))
-            emit('state', state='error')
-            emit('error', msg=str(exc))
-            w.emit('error', level=logging.ERROR, error=str(exc), done_segments=done)
-    finally:
-        if plotter:
-            plotter.close()
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 

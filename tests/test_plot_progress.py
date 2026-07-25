@@ -1,11 +1,11 @@
 import unittest
 
-import web.server as server
+from plotter.worker import progress_payload
 
 
 class PlotProgressTest(unittest.TestCase):
     def test_progress_payload_reports_elapsed_remaining_and_shapes(self):
-        payload = server._plot_progress_payload(
+        payload = progress_payload(
             done_segments=50,
             total_segments=100,
             done_shapes=4,
@@ -25,7 +25,7 @@ class PlotProgressTest(unittest.TestCase):
         self.assertAlmostEqual(payload["progress_fraction"], 0.5)
 
     def test_progress_payload_handles_zero_total(self):
-        payload = server._plot_progress_payload(
+        payload = progress_payload(
             done_segments=0,
             total_segments=0,
             done_shapes=0,
