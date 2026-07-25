@@ -5,7 +5,7 @@ from xml.etree import ElementTree as ET
 
 import serial
 from flask import (
-    Blueprint, current_app, request, jsonify, Response, stream_with_context,
+    Blueprint, current_app, request, jsonify, Response,
     send_file, send_from_directory, g,
 )
 
@@ -13,6 +13,7 @@ from web.app import AppComponents, create_app
 from web import obslog
 from web.obslog import WideEvent
 from web.routes.machine import MachineRouteDeps, create_machine_routes
+from web.routes.plotting import PlotRouteDeps, create_plot_routes
 from web.routes.projects import ProjectRouteDeps, create_project_routes
 from web.session import SESSION
 
@@ -847,6 +848,12 @@ def _checkpoint_plot_job(job, **updates):
 def _plot_thread_alive():
     return bool(_plot_thread and _plot_thread.is_alive())
 
+
+def _set_plot_thread(thread):
+    global _plot_thread
+    _plot_thread = thread
+
+
 def _normalised_plot_job(job):
     if not job:
         return None
@@ -1470,176 +1477,31 @@ def cavalry_reconnect():
     return jsonify(ok=True, layer_id=layer.id, captured=captured,
                    composition=_composition_payload())
 
-@routes.route('/api/placement', methods=['POST'])
-def placement_route():
-    data = request.json or {}
-    SESSION.placement = {
-        'x': float(data.get('x', 0)),
-        'y': float(data.get('y', 0)),
-    }
-    return jsonify(ok=True)
-
-@routes.route('/api/plot/estimate')
-def plot_estimate():
-    _ensure_current_svg()
-    if SESSION.current_svg is None:
-        return jsonify(error='No SVG loaded'), 400
-    try:
-        settings = cfg.copy()
-        polylines = _placed_polylines(
-            SESSION.current_svg, settings, placement={'x': 0.0, 'y': 0.0}, respect_stop=False
-        )
-        if not polylines:
-            return jsonify(error='No paths found in SVG.'), 400
-        return jsonify(ok=True, **_estimate_polylines(polylines, settings))
-    except Exception as exc:
-        return jsonify(error=str(exc)), 500
-
-@routes.route('/api/plot/job')
-def plot_job_route():
-    return jsonify(_plot_job_public(_load_plot_job()))
-
-@routes.route('/api/plot/pens')
-def plot_pens_route():
-    """Pens detected in the current drawing, in plot order, for the pre-plot
-    confirm window. ``multi`` is True only when >1 pen has paths."""
-    _ensure_current_svg()
-    if SESSION.current_svg is None:
-        return jsonify(error='No SVG loaded'), 400
-    split = _split_svg_pens(SESSION.current_svg)
-    pens = [{'name': p['name'], 'colour': p['colour'], 'shapes': p['shapes']}
-            for p in split]
-    return jsonify(ok=True, multi=len(pens) > 1, pens=pens)
-
-@routes.route('/api/plot/preview-paths')
-def plot_preview_paths():
-    """Ordered polylines (plot order) for the preview emulator, per pen.
-
-    Mirrors /api/plot/estimate: fixed placement + respect_stop=False dodges the
-    stale-_stop_event bug. No timing here — the client retimes from settings so
-    speed changes don't need a round trip. Coords in mm, machine convention
-    (Y negative = down), rounded to 2 decimals."""
-    _ensure_current_svg()
-    if SESSION.current_svg is None:
-        return jsonify(error='No SVG loaded'), 400
-    try:
-        settings = cfg.copy()
-        split = _split_svg_pens(SESSION.current_svg)
-        # Mirror _create_plot_job exactly: only a >1-pen drawing plots per pen.
-        # A single-pen drawing plots the whole composed SVG — where crop/mask are
-        # already baked into geometry — so preview geometry matches what actually
-        # plots. Report the matched pen's name/colour (not a synthetic 'Pen') so
-        # the emulator legend shows the real pen.
-        if len(split) > 1:
-            entries = [(p['name'], p['colour'], p['svg'].encode('utf-8'))
-                       for p in split]
-        elif split:
-            entries = [(split[0]['name'], split[0]['colour'], SESSION.current_svg)]
-        else:
-            entries = [('Pen', '#000000', SESSION.current_svg)]
-        pens = []
-        found_any = False
-        for name, colour, svg_bytes in entries:
-            polylines = _placed_polylines(
-                svg_bytes, settings, placement={'x': 0.0, 'y': 0.0},
-                respect_stop=False,
-            )
-            paths = []
-            for poly in polylines:
-                if len(poly) < 2:
-                    continue
-                flat = []
-                for x, y in poly:
-                    flat.append(round(float(x), 2))
-                    flat.append(round(float(y), 2))
-                paths.append(flat)
-            if paths:
-                found_any = True
-            pens.append({'name': name, 'colour': colour, 'paths': paths})
-        if not found_any:
-            return jsonify(error='No paths found in SVG.'), 400
-        return jsonify(ok=True, pens=pens)
-    except Exception as exc:
-        return jsonify(error=str(exc)), 500
-
-@routes.route('/api/plot/confirm-pen', methods=['POST'])
-def confirm_pen_route():
-    """Operator confirmed the pen swap — unblock the waiting multi-pen worker."""
-    _pen_change_event.set()
-    return jsonify(ok=True)
-
-@routes.route('/api/plot', methods=['POST'])
-def plot():
-    global _plot_thread, _stop_event
-    with SESSION.lock:
-        _ensure_current_svg()
-        if SESSION.current_svg is None:
-            return jsonify(error='No SVG loaded'), 400
-        if _plot_thread and _plot_thread.is_alive():
-            return jsonify(error='Already plotting'), 400
-        _reset_events('state')
-        _stop_event.clear()
-        _pen_change_event.clear()
-        job = _create_plot_job(SESSION.current_svg, cfg.copy(), {'x': 0.0, 'y': 0.0})
-        _plot_thread = threading.Thread(
-            target=_plot_worker, args=(job, g.request_id), daemon=True
-        )
-        _plot_thread.start()
-        return jsonify(ok=True, job=_plot_job_public(job))
-
-@routes.route('/api/plot/resume', methods=['POST'])
-def resume_plot():
-    global _plot_thread, _stop_event
-    with SESSION.lock:
-        job = _normalised_plot_job(_load_plot_job())
-        public = _plot_job_public(job)
-        if not public.get('exists'):
-            return jsonify(error='No saved plot job'), 404
-        if not public.get('resumable'):
-            return jsonify(error='Saved plot job is not resumable'), 400
-        if _plot_thread and _plot_thread.is_alive():
-            return jsonify(error='Already plotting'), 400
-        _reset_events('state')
-        _stop_event.clear()
-        _pen_change_event.clear()
-        _plot_thread = threading.Thread(
-            target=_plot_worker, args=(job, g.request_id), daemon=True
-        )
-        _plot_thread.start()
-        return jsonify(ok=True, job=_plot_job_public(job))
-
-@routes.route('/api/plot/discard', methods=['POST'])
-def discard_plot_job():
-    if _plot_thread and _plot_thread.is_alive():
-        return jsonify(error='Cannot discard while plotting'), 400
-    _delete_plot_job()
-    return jsonify(ok=True)
-
-@routes.route('/api/stop', methods=['POST'])
-def stop_plot():
-    _stop_event.set()
-    emit('state', state='idle')
-    emit('log', msg='Stopped by user.')
-    return jsonify(ok=True)
-
-@routes.route('/api/stream')
-def stream():
-    def generate():
-        q = _subscribe_events()
-        try:
-            while True:
-                try:
-                    evt = q.get(timeout=15)
-                    yield f"data: {json.dumps(evt)}\n\n"
-                except queue.Empty:
-                    yield 'data: {"t":"ping"}\n\n'
-        finally:
-            _unsubscribe_events(q)
-    return Response(
-        stream_with_context(generate()),
-        mimetype='text/event-stream',
-        headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'},
+plot_routes = create_plot_routes(
+    PlotRouteDeps(
+        session=SESSION,
+        settings=cfg,
+        ensure_current_svg=_ensure_current_svg,
+        placed_polylines=_placed_polylines,
+        estimate_polylines=_estimate_polylines,
+        split_svg_pens=_split_svg_pens,
+        load_job=_load_plot_job,
+        normalise_job=_normalised_plot_job,
+        public_job=_plot_job_public,
+        create_job=_create_plot_job,
+        delete_job=_delete_plot_job,
+        get_plot_thread=lambda: _plot_thread,
+        set_plot_thread=_set_plot_thread,
+        thread_factory=lambda **kwargs: threading.Thread(**kwargs),
+        plot_worker=_plot_worker,
+        reset_events=_reset_events,
+        stop_event=_stop_event,
+        pen_change_event=_pen_change_event,
+        emit=emit,
+        subscribe_events=_subscribe_events,
+        unsubscribe_events=_unsubscribe_events,
     )
+)
 
 # ── Projects ────────────────────────────────────────────────────────────────
 
@@ -2957,7 +2819,7 @@ def api_export_cancel():
 
 # Backwards-compatible import surface for tests and ``python -m web.server``.
 # New WSGI integrations should import ``web.app:create_app`` directly.
-blueprints = (routes, project_routes, machine_routes)
+blueprints = (routes, project_routes, machine_routes, plot_routes)
 app_components = AppComponents(
     blueprints=blueprints,
     before_request=_wide_event_start,
