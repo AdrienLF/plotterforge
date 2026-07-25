@@ -129,20 +129,20 @@ class FakeProject:
 
 class CavalryBridgeTest(unittest.TestCase):
     def setUp(self):
-        self.old_project = server._project
-        server._project = FakeProject()
-        server._cavalry_pending = None
-        server._cavalry_dismissed = None
+        self.old_project = server.SESSION.project
+        server.SESSION.project = FakeProject()
+        server.SESSION.cavalry_pending = None
+        server.SESSION.cavalry_dismissed = None
         self.client = server.app.test_client()
 
     def tearDown(self):
-        server._project = self.old_project
-        server._cavalry_pending = None
-        server._cavalry_dismissed = None
+        server.SESSION.project = self.old_project
+        server.SESSION.cavalry_pending = None
+        server.SESSION.cavalry_dismissed = None
 
     @property
     def comp(self):
-        return server._project.composition
+        return server.SESSION.project.composition
 
     def post(self, body=CAVALRY_SVG, session="aaa"):
         return self.client.post("/api/cavalry", data=body,
@@ -172,7 +172,7 @@ class CavalryBridgeTest(unittest.TestCase):
         r = self.post()
         self.assertEqual(r.status_code, 202)
         self.assertEqual(len(self.comp.layers), 0)
-        self.assertEqual(server._cavalry_pending["session"], "aaa")
+        self.assertEqual(server.SESSION.cavalry_pending["session"], "aaa")
 
     def test_new_decision_creates_live_layer_then_captures(self):
         self.post()
@@ -182,7 +182,7 @@ class CavalryBridgeTest(unittest.TestCase):
         layer = self.comp.layers[0]
         self.assertEqual(layer.source,
                          {"bridge": "cavalry", "live": True, "session": "aaa"})
-        self.assertIsNone(server._cavalry_pending)
+        self.assertIsNone(server.SESSION.cavalry_pending)
         # Same session now flows straight in.
         r2 = self.post(CAVALRY_SVG.replace("L1080 0", "L540 0"))
         self.assertEqual(r2.status_code, 200)
@@ -206,7 +206,7 @@ class CavalryBridgeTest(unittest.TestCase):
         layer = self.comp.layers[0]
         self.assertEqual(layer.source["session"], "held")
         self.assertIn("L1080 0", layer.svg)
-        self.assertIsNone(server._cavalry_pending)
+        self.assertIsNone(server.SESSION.cavalry_pending)
 
     # ── reconnect ─────────────────────────────────────────────────────────────
     def _capture_layer(self, session="aaa"):
@@ -271,8 +271,8 @@ class CavalryBridgeTest(unittest.TestCase):
         self.post(session="bbb")
         r = self.decide("dismiss")
         self.assertEqual(r.status_code, 200)
-        self.assertIsNone(server._cavalry_pending)
-        self.assertEqual(server._cavalry_dismissed, "bbb")
+        self.assertIsNone(server.SESSION.cavalry_pending)
+        self.assertEqual(server.SESSION.cavalry_dismissed, "bbb")
         # Further posts from bbb still park but keep quiet.
         r2 = self.post(session="bbb")
         self.assertEqual(r2.status_code, 202)
@@ -285,8 +285,8 @@ class CavalryBridgeTest(unittest.TestCase):
         self.post(CAVALRY_SVG.replace("L1080 0", "L9 0"), session="bbb")
         r = self.reconnect(layer.id)
         self.assertEqual(r.status_code, 200)
-        self.assertIsNone(server._cavalry_dismissed)
-        self.assertIsNone(server._cavalry_pending)
+        self.assertIsNone(server.SESSION.cavalry_dismissed)
+        self.assertIsNone(server.SESSION.cavalry_pending)
         self.assertTrue(layer.source["live"])
         self.assertEqual(layer.source["session"], "bbb")
         self.assertIn("L9 0", layer.svg)    # adopted the parked frame
@@ -318,14 +318,14 @@ class CavalryBridgeTest(unittest.TestCase):
         self._capture_layer("aaa")
         self.post(session="bbb")
         self.decide("dismiss")
-        self.assertEqual(server._cavalry_dismissed, "bbb")
+        self.assertEqual(server.SESSION.cavalry_dismissed, "bbb")
 
         replacement = FakeProject()
         with patch.object(server, "get_or_create", return_value=replacement):
             server._switch_project("another-project")
 
-        self.assertIsNone(server._cavalry_pending)
-        self.assertIsNone(server._cavalry_dismissed)
+        self.assertIsNone(server.SESSION.cavalry_pending)
+        self.assertIsNone(server.SESSION.cavalry_dismissed)
 
 
 if __name__ == "__main__":

@@ -90,17 +90,17 @@ class FakeSegmentationAdapter:
 class RegionsApiTest(unittest.TestCase):
     def setUp(self):
         self._orig_dir = project_mod.PROJECTS_DIR
-        self._orig_project = server._project
-        self._orig_adapter = server._segmentation_adapter
+        self._orig_project = server.SESSION.project
+        self._orig_adapter = server.SESSION.segmentation_adapter
         self._tmp = tempfile.TemporaryDirectory()
         project_mod.PROJECTS_DIR = Path(self._tmp.name)
-        server._project = project_mod.create_project("API")
-        server._segmentation_adapter = FakeSegmentationAdapter()
+        server.SESSION.project = project_mod.create_project("API")
+        server.SESSION.segmentation_adapter = FakeSegmentationAdapter()
         self.client = server.app.test_client()
 
     def tearDown(self):
-        server._segmentation_adapter = self._orig_adapter
-        server._project = self._orig_project
+        server.SESSION.segmentation_adapter = self._orig_adapter
+        server.SESSION.project = self._orig_project
         project_mod.PROJECTS_DIR = self._orig_dir
         self._tmp.cleanup()
 
@@ -144,11 +144,15 @@ class RegionsApiTest(unittest.TestCase):
         self.assertEqual(mask_response.mimetype, "image/png")
         mask_response.close()
 
-    def test_process_rejects_missing_region(self):
+    def test_generate_rejects_missing_region(self):
+        """Repointed from the deleted /api/process. Per-layer generation now
+        carries the same guard."""
         self._upload_image()
+        add = self.client.post("/api/composition/add-layer", json={})
+        layer_id = add.get_json()["composition"]["layers"][-1]["id"]
 
         response = self.client.post(
-            "/api/process",
+            f"/api/composition/layers/{layer_id}/pathfinding/generate",
             json={"pfm_id": "voronoi_stippling", "params": {}, "region_id": "missing"},
         )
 
@@ -159,31 +163,31 @@ class RegionsApiTest(unittest.TestCase):
 class SmartRegionLayerApiTest(unittest.TestCase):
     def setUp(self):
         self._orig_dir = project_mod.PROJECTS_DIR
-        self._orig_project = server._project
+        self._orig_project = server.SESSION.project
         self._tmp = tempfile.TemporaryDirectory()
         project_mod.PROJECTS_DIR = Path(self._tmp.name)
-        server._project = project_mod.create_project("Smart Layers")
+        server.SESSION.project = project_mod.create_project("Smart Layers")
         self.client = server.app.test_client()
 
         src = io.BytesIO()
         Image.new("RGBA", (4, 3), (10, 20, 30, 255)).save(src, format="PNG")
-        server._project.set_image(src.getvalue(), "source.png")
+        server.SESSION.project.set_image(src.getvalue(), "source.png")
         mask = Image.new("L", (4, 3), 0)
         mask.putpixel((1, 1), 255)
         mask.putpixel((2, 1), 255)
-        self.region = server._project.add_region(
+        self.region = server.SESSION.project.add_region(
             name="Face",
             mask=mask,
             bbox_px={"x": 1, "y": 1, "width": 2, "height": 1},
         )
 
     def tearDown(self):
-        server._project = self._orig_project
+        server.SESSION.project = self._orig_project
         project_mod.PROJECTS_DIR = self._orig_dir
         self._tmp.cleanup()
 
     def test_masked_raster_endpoint_returns_region_alpha(self):
-        layer = server._project.composition.add_layer(
+        layer = server.SESSION.project.composition.add_layer(
             '<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"></svg>',
             "Face",
             "pathfinding",
@@ -191,7 +195,7 @@ class SmartRegionLayerApiTest(unittest.TestCase):
         )
         layer.region_id = self.region.id
         layer.display_mode = "raster"
-        server._project.save_composition_layers()
+        server.SESSION.project.save_composition_layers()
 
         response = self.client.get(f"/api/composition/layers/{layer.id}/raster")
 
@@ -204,14 +208,14 @@ class SmartRegionLayerApiTest(unittest.TestCase):
         self.assertEqual(image.getchannel("A").getextrema(), (0, 255))
 
     def test_layer_style_generation_updates_only_target_layer(self):
-        target = server._project.composition.add_layer(
+        target = server.SESSION.project.composition.add_layer(
             '<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"><path d="M0 0 L1 1"/></svg>',
             "Face",
             "pathfinding",
             {},
         )
         target.region_id = self.region.id
-        other = server._project.composition.add_layer(
+        other = server.SESSION.project.composition.add_layer(
             '<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"><path d="M2 2 L3 3"/></svg>',
             "Background",
             "pathfinding",
@@ -246,7 +250,7 @@ class SmartRegionLayerApiTest(unittest.TestCase):
     def test_layer_style_generation_without_region_uses_whole_image(self):
         # Path finding is an effect on the layer; a region is optional. Without
         # one it runs on the whole image and occludes the full layer footprint.
-        target = server._project.composition.add_layer(
+        target = server.SESSION.project.composition.add_layer(
             '<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"></svg>',
             "Whole",
             "pathfinding",
@@ -283,7 +287,7 @@ class SmartRegionLayerApiTest(unittest.TestCase):
         # Regression: switching a layer that was generated with a region back to
         # "Whole image" must regenerate without the region, not silently re-use
         # the old region from layer.source.
-        target = server._project.composition.add_layer(
+        target = server.SESSION.project.composition.add_layer(
             '<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"></svg>',
             "Face",
             "pathfinding",
@@ -312,7 +316,7 @@ class SmartRegionLayerApiTest(unittest.TestCase):
         self.assertIsNone(layer["source"]["region_id"])
 
     def test_add_layer_endpoint_creates_empty_pathfinding_layer(self):
-        before = len(server._project.composition.layers)
+        before = len(server.SESSION.project.composition.layers)
         response = self.client.post("/api/composition/add-layer", json={})
 
         self.assertEqual(response.status_code, 200)
@@ -335,18 +339,18 @@ class WorkflowLayerSeparationTest(unittest.TestCase):
 
     def setUp(self):
         self._orig_dir = project_mod.PROJECTS_DIR
-        self._orig_project = server._project
+        self._orig_project = server.SESSION.project
         self._tmp = tempfile.TemporaryDirectory()
         project_mod.PROJECTS_DIR = Path(self._tmp.name)
-        server._project = project_mod.create_project("Workflows")
+        server.SESSION.project = project_mod.create_project("Workflows")
 
     def tearDown(self):
-        server._project = self._orig_project
+        server.SESSION.project = self._orig_project
         project_mod.PROJECTS_DIR = self._orig_dir
         self._tmp.cleanup()
 
     def test_generate_does_not_clobber_selected_pathfinding_layer(self):
-        comp = server._project.composition
+        comp = server.SESSION.project.composition
         pf = comp.add_layer(self.SVG, "Face", "pathfinding", {})  # becomes selected
         server._set_workflow_layer(self.SVG, "Spokes", "generate",
                                    {"generator_id": "spokes_and_circles"})
@@ -355,14 +359,14 @@ class WorkflowLayerSeparationTest(unittest.TestCase):
         self.assertTrue(any(l.kind == "generate" for l in comp.layers))
 
     def test_regenerate_replaces_selected_generate_layer_in_place(self):
-        comp = server._project.composition
+        comp = server.SESSION.project.composition
         gen = comp.add_layer(self.SVG, "Spokes", "generate", {})  # becomes selected
         server._set_workflow_layer(self.SVG, "Spokes", "generate", {})
         self.assertEqual(len(comp.layers), 1)
         self.assertEqual(comp.layers[0].id, gen.id)
 
     def test_pathfinding_does_not_clobber_selected_generate_layer(self):
-        comp = server._project.composition
+        comp = server.SESSION.project.composition
         gen = comp.add_layer(self.SVG, "Spokes", "generate", {})  # becomes selected
         server._set_workflow_layer(self.SVG, "Face", "pathfinding", {})
         self.assertEqual(len(comp.layers), 2)

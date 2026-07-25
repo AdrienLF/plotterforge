@@ -1,15 +1,22 @@
 import os, json, threading, queue, time, tempfile, re, io, zipfile, math, base64, uuid, pickle, hashlib, logging, shutil
+import contextlib, itertools
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import serial
 from flask import (
-    Flask, render_template, request, jsonify, Response, stream_with_context,
+    Blueprint, current_app, request, jsonify, Response, stream_with_context,
     send_file, send_from_directory, g,
 )
 
+from web.app import AppComponents, create_app
 from web import obslog
 from web.obslog import WideEvent
+from web.routes.projects import ProjectRouteDeps, create_project_routes
+from web.session import SESSION
+
+from integrations.sam2 import LocalSam2Adapter
+from plotter import grbl as _grbl, paths as _paths
 
 from engine import accel, fields, svg_io
 from engine.canvas import DrawingArea, AREA_PRESETS
@@ -39,10 +46,10 @@ from engine.geometry import clip_polyline_polygon
 from engine.layer_clip import iter_drawables_with_clips, prune_clip_levels
 from engine.regions import mask_bbox
 from engine import project as project_mod
-from engine.project import Project, VersionSnapshotError, get_or_create
+from engine.project import VersionSnapshotError, get_or_create
 from engine.versioning import render_polyline_thumbnail
 
-app = Flask(__name__)
+routes = Blueprint('routes', __name__)
 
 # ── Wide-event request logging ──────────────────────────────────────────────────
 # One `http.request` line per request, correlated to worker runs by request_id.
@@ -53,14 +60,12 @@ _LOG_SUPPRESS_PATHS = {
 }
 
 
-@app.before_request
 def _wide_event_start():
     g.request_id = request.headers.get('X-Request-Id') or obslog.new_request_id()
     g.wide = WideEvent('http.request', g.request_id)
     g.wide_suppress = request.path in _LOG_SUPPRESS_PATHS
 
 
-@app.after_request
 def _wide_event_finish(resp):
     wide = getattr(g, 'wide', None)
     if wide is not None:
@@ -72,7 +77,6 @@ def _wide_event_finish(resp):
     return resp
 
 
-@app.teardown_request
 def _wide_event_teardown(exc):
     # Catch unhandled 500s where after_request never ran.
     wide = getattr(g, 'wide', None)
@@ -93,18 +97,61 @@ def _params_summary(params, limit=120):
 
 # ── Settings ──────────────────────────────────────────────────────────────────
 
-SETTINGS_PATH = Path.home() / '.plotter_settings.json'
-PLOT_JOB_PATH = Path.home() / '.plotter_resume_job.json'
-PLOT_PATHS_CACHE = Path.home() / '.plotter_paths_cache.pkl'
-PI_BRIDGE_PORT = 'socket://100.92.241.24:4000'
+# Plotter state lives alongside projects in the workspace rather than as loose
+# dotfiles in $HOME. _migrate_home_dotfiles below moves any pre-existing ones.
+_STATE_DIR = project_mod.WORKSPACE / 'state'
+SETTINGS_PATH = _STATE_DIR / 'plotter-settings.json'
+PLOT_JOB_PATH = _STATE_DIR / 'resume-job.json'
+PLOT_PATHS_CACHE = _STATE_DIR / 'paths-cache.pkl'
+
+_LEGACY_DOTFILES = {
+    SETTINGS_PATH: Path.home() / '.plotter_settings.json',
+    PLOT_JOB_PATH: Path.home() / '.plotter_resume_job.json',
+    PLOT_PATHS_CACHE: Path.home() / '.plotter_paths_cache.pkl',
+}
+
+
+def _migrate_home_dotfiles():
+    """One-time move of the pre-workspace dotfiles. Mirrors
+    engine.project._migrate_legacy_workspace so an upgrade keeps your machine
+    settings and any resumable plot job."""
+    try:
+        _STATE_DIR.mkdir(parents=True, exist_ok=True)
+        for new, old in _LEGACY_DOTFILES.items():
+            if old.exists() and not new.exists():
+                old.replace(new)
+    except OSError as exc:  # a read-only home must not stop the server booting
+        logging.getLogger('plotter.server').warning(
+            'could not migrate legacy dotfiles: %s', exc)
+
+
+_migrate_home_dotfiles()
+
+# Default port: the Pi-connected plotter reached over Tailscale via its socat
+# bridge. Overridable with PLOTTER_PORT_URL so the address is not baked into
+# the source; '/dev/ttyACM0' is right when the server runs on the Pi itself.
+PI_BRIDGE_PORT = os.environ.get('PLOTTER_PORT_URL', 'socket://plotter.local:4000')
 LEGACY_USB_PORT = '/dev/ttyACM0'
+# Shortcut buttons in the Plotter ▸ Setup tab, served to the frontend so the
+# addresses are configurable in one place rather than hardcoded in the UI.
+PORT_PRESETS = [
+    {'id': 'bridge', 'label': 'Network bridge', 'port': PI_BRIDGE_PORT},
+    {'id': 'usb', 'label': 'USB', 'port': LEGACY_USB_PORT},
+]
+_LOCAL_PTY = os.environ.get('PLOTTER_LOCAL_PTY')
+if _LOCAL_PTY:
+    PORT_PRESETS.insert(0, {'id': 'pty', 'label': 'Local PTY', 'port': _LOCAL_PTY})
 
 DEFAULTS = {
     # Reach the Pi-connected plotter over Tailscale via its socat bridge.
     # Use '/dev/ttyACM0' instead when the server runs on the Pi itself.
     'port':            PI_BRIDGE_PORT,
-    'paper_width':     297.0,
-    'paper_height':    420.0,
+    # Removed: 'paper_width' / 'paper_height'. They were a third, independent
+    # copy of the page size with their own preset picker in the Plotter panel,
+    # and nothing in the backend ever read them — not the plot pipeline, not the
+    # estimator, not the serial driver. Page size now comes from the drawing
+    # area alone (see Project.sync_page_from_area). Also removed 'auto_rotate',
+    # declared here and never read anywhere.
     'pen_pos_up':      0.5,
     'pen_pos_down':    2.0,
     'speed_pendown':   2000,
@@ -113,7 +160,6 @@ DEFAULTS = {
     'pen_rate_lower':  5000,
     'pen_delay_up':    0,
     'pen_delay_down':  0,
-    'auto_rotate':     True,
     'reordering':      'nearest',
     'merge_tolerance_mm': 0.0,
     'copies':          1,
@@ -150,17 +196,9 @@ _export_stop_event = threading.Event()
 _subscribers = set()
 _subscribers_lock = threading.Lock()
 _last_events = {}
-_current_svg = None   # bytes (the composed SVG; may be stale — see _composition_dirty)
-_composition_dirty = True  # recompose _current_svg lazily, on demand
-_placement   = {'x': 0.0, 'y': 0.0}  # mm offset from page top-left
 
 # ── PlotterForge state (image → PFM → drawing) ───────────────────────────────────────
-_project        = get_or_create('default')
-_drawing        = None    # last engine.Drawing produced
 _process_thread = None
-# Serializes worker validation/start with project transition check/mutation.
-_operation_lock = threading.Lock()
-_segmentation_adapter = None
 
 # Cavalry tessellation bakes are staged outside projects so a complete pattern
 # can be validated and installed atomically before it enters PFM discovery.
@@ -207,26 +245,79 @@ def _project_public(p):
     }
 
 def _switch_project(pid):
-    global _project, _drawing, _current_svg, _placement
-    global _cavalry_pending, _cavalry_dismissed
-    _cavalry_pending = None  # a parked Cavalry frame belongs to the old project
-    _cavalry_dismissed = None
+    # reset_for_project drops the drawing, composed SVG, placement and any
+    # parked Cavalry frame — all of which belonged to the outgoing project.
     _reset_events('proc', 'state')
-    _project = get_or_create(pid)
-    _drawing = None
-    _current_svg = None
-    _placement = {'x': 0.0, 'y': 0.0}
+    SESSION.reset_for_project(get_or_create(pid))
     _sync_current_svg_from_composition()
-    return _project
+    return SESSION.project
 
 def _project_transition_blocked():
     if ((_process_thread and _process_thread.is_alive())
-            or (_plot_thread and _plot_thread.is_alive())):
+            or (_plot_thread and _plot_thread.is_alive())
+            or _busy_operations()):
         return jsonify(error='Project transition blocked while work is active'), 409
     return None
 
+
+# ── In-flight synchronous operations ──────────────────────────────────────────
+# The two thread globals above only cover work that runs on a background thread.
+# Per-layer pathfinding runs straight in the Flask request thread and was
+# invisible to the transition guard. A project switch landing in the middle of
+# it left the handler holding objects from the old project while every fresh
+# `SESSION.project` read returned the new one.
+_operations: dict[int, str] = {}   # id -> project id it started under
+_operations_lock = threading.Lock()
+_operation_seq = itertools.count(1)
+
+
+def _busy_operations() -> bool:
+    with _operations_lock:
+        return bool(_operations)
+
+
+@contextlib.contextmanager
+def track_operation():
+    """Register a synchronous operation, yielding the project it began under.
+
+    Callers should treat the yielded project as *the* project for the whole
+    operation rather than re-reading the global, and check
+    ``operation_project_changed`` before writing anything back.
+    """
+    # Project transitions hold SESSION.lock from their idle check through the
+    # actual switch. Taking that same lock here closes the check/register race:
+    # either this operation is registered first and the switch returns 409, or
+    # the switch completes first and this operation captures the new project.
+    with SESSION.lock:
+        project = SESSION.project
+        op_id = next(_operation_seq)
+        with _operations_lock:
+            _operations[op_id] = project.id
+    try:
+        yield project
+    finally:
+        with _operations_lock:
+            _operations.pop(op_id, None)
+
+
+def operation_project_changed(project) -> bool:
+    """True if the current project moved out from under a running operation."""
+    return project is not SESSION.project
+
+
+def _save_layers_if_current(project) -> bool:
+    """Persist layers only while ``project`` is still the open one.
+
+    Writing unconditionally could lose the completed result, save unrelated
+    new-project state, and let process-global drawing state cross projects.
+    """
+    if operation_project_changed(project):
+        return False
+    project.save_composition_layers()
+    return True
+
 def _composition():
-    return _project.composition
+    return SESSION.project.composition
 
 def _composition_has_visible_layers():
     return any(layer.visible for layer in _composition().layers)
@@ -237,27 +328,25 @@ def _composed_svg_bytes():
     return compose_visible_svg(_composition()).encode()
 
 def _recompose_current_svg():
-    global _current_svg, _placement, _composition_dirty
     composed = _composed_svg_bytes()
     if composed is not None:
-        _current_svg = composed
-        _placement = {'x': 0.0, 'y': 0.0}
-    _composition_dirty = False
+        SESSION.current_svg = composed
+        SESSION.placement = {'x': 0.0, 'y': 0.0}
+    SESSION.composition_dirty = False
     return composed
 
 def _ensure_current_svg():
     """Recompose only if a mutation has marked the composition dirty."""
-    if _composition_dirty:
+    if SESSION.composition_dirty:
         _recompose_current_svg()
-    return _current_svg
+    return SESSION.current_svg
 
 def _sync_current_svg_from_composition():
     # ponytail: just flag dirty (O(1)). The heavy recompose — parse + serialize
     # every path, plus occlusion line-clipping — is deferred to whoever actually
     # needs the composed SVG (plot / estimate / export) instead of running on
     # every layer toggle, show/hide, or nudge.
-    global _composition_dirty
-    _composition_dirty = True
+    SESSION.composition_dirty = True
     return None
 
 def _replace_selected_composition_layer(svg, name, kind, source):
@@ -268,8 +357,8 @@ def _replace_selected_composition_layer(svg, name, kind, source):
         kind=kind,
         source=source,
     )
-    _project.save_composition_layers()
-    _recompose_current_svg()  # workers read _current_svg right after — recompose now
+    SESSION.project.save_composition_layers()
+    _recompose_current_svg()  # workers read SESSION.current_svg right after — recompose now
     return layer
 
 def _set_workflow_layer(svg, name, kind, source):
@@ -293,12 +382,13 @@ def _set_workflow_layer(svg, name, kind, source):
         layer = replace_selected_layer(comp, svg, name=name, kind=kind, source=source)
     else:
         layer = comp.add_layer(svg, name=name, kind=kind, source=source)
-    _project.save_composition_layers()
-    _recompose_current_svg()  # workers read _current_svg right after — recompose now
+    SESSION.project.save_composition_layers()
+    _recompose_current_svg()  # workers read SESSION.current_svg right after — recompose now
     return layer
 
-def _composition_payload():
-    return _composition().to_dict(include_svg=True)
+def _composition_payload(project=None):
+    project = project if project is not None else SESSION.project
+    return project.composition.to_dict(include_svg=True)
 
 def _layer_by_id(layer_id):
     return next((l for l in _composition().layers if l.id == layer_id), None)
@@ -316,7 +406,7 @@ def _normalize_pathfinding_style(value=None):
         status = 'stale'
     return {
         'enabled': bool(data.get('enabled', True)),
-        'pfm_id': str(data.get('pfm_id') or _project.pfm_id),
+        'pfm_id': str(data.get('pfm_id') or SESSION.project.pfm_id),
         'params': dict(data.get('params') or {}),
         'status': status,
         'error': str(data.get('error') or ''),
@@ -353,14 +443,15 @@ def _mask_outline_path(mask, layer_w, layer_h):
     return {'type': 'path', 'd': d}
 
 
-def _region_occlusion_mask(region, layer):
-    image = _project.open_image()
+def _region_occlusion_mask(region, layer, project=None):
+    project = project if project is not None else SESSION.project
+    image = project.open_image()
     if image is None:
         return None
     image_w, image_h = image.size
     if not image_w or not image_h or not layer.width or not layer.height:
         return None
-    mask = _project.open_region_mask(region.id)
+    mask = project.open_region_mask(region.id)
     if mask is not None:
         outline = _mask_outline_path(mask, layer.width, layer.height)
         if outline:
@@ -380,237 +471,19 @@ def _region_occlusion_mask(region, layer):
 
 def _regions_payload():
     return {
-        'regions': [r.to_dict() for r in getattr(_project, 'regions', [])],
-        'selected_region_id': getattr(_project, 'selected_region_id', None),
+        'regions': [r.to_dict() for r in getattr(SESSION.project, 'regions', [])],
+        'selected_region_id': getattr(SESSION.project, 'selected_region_id', None),
     }
 
-class LocalSam2Adapter:
-    """Lazy local SAM 2 image predictor adapter.
-
-    The app can boot without SAM installed. Status and predict surface a clean
-    unavailable state instead of importing heavyweight dependencies at module
-    import time.
-    """
-
-    CHECKPOINT_BASE_URL = 'https://dl.fbaipublicfiles.com/segment_anything_2/092824/'
-    # model id -> SAM 2 hydra config. Checkpoint file is f'{model}.pt'.
-    MODELS = {
-        'sam2.1_hiera_tiny':      'configs/sam2.1/sam2.1_hiera_t.yaml',
-        'sam2.1_hiera_small':     'configs/sam2.1/sam2.1_hiera_s.yaml',
-        'sam2.1_hiera_base_plus': 'configs/sam2.1/sam2.1_hiera_b+.yaml',
-        'sam2.1_hiera_large':     'configs/sam2.1/sam2.1_hiera_l.yaml',
-    }
-
-    def __init__(self, checkpoint=None, config=None, model=None):
-        self._predictor = None
-        self._error = None
-        self.setup_state = 'idle'
-        self.setup_progress = 0.0
-        self._setup_lock = threading.Lock()
-        self._setup_thread = None
-        model = model or cfg.get('sam_model') or os.environ.get('SAM2_MODEL') or 'sam2.1_hiera_tiny'
-        # Explicit checkpoint/config (constructor or env) pin paths and skip the
-        # registry — power-user escape hatch kept from the original adapter.
-        self._pin_checkpoint = checkpoint or os.environ.get('SAM2_CHECKPOINT')
-        self._pin_config = config or os.environ.get('SAM2_CONFIG')
-        # SAM2_AUTO_SETUP gates only checkpoint download (a plain file). Packages
-        # are never installed at runtime — the setup scripts own that. Disable it
-        # in tests/power-user setups to require an explicit checkpoint.
-        self.auto_setup = os.environ.get('SAM2_AUTO_SETUP', '1') not in ('0', 'false', 'False')
-        self._apply_model(model if model in self.MODELS else 'sam2.1_hiera_tiny')
-
-    def _apply_model(self, model):
-        self.model = model
-        self.config = self._pin_config or self.MODELS[model]
-        self.checkpoint = self._pin_checkpoint or str(
-            project_mod.WORKSPACE / 'models' / f'{model}.pt')
-        self.checkpoint_url = os.environ.get(
-            'SAM2_CHECKPOINT_URL', self.CHECKPOINT_BASE_URL + f'{model}.pt')
-
-    def set_model(self, model):
-        if model not in self.MODELS:
-            raise ValueError(f'Unknown SAM model {model!r}')
-        if model == self.model:
-            return
-        # An explicit UI choice overrides any env/constructor pin.
-        self._pin_checkpoint = None
-        self._pin_config = None
-        self._predictor = None
-        self._error = None
-        self.setup_state = 'idle'
-        self.setup_progress = 0.0
-        self._apply_model(model)
-        # Start fetching the newly chosen model so the UI can show progress.
-        self.prepare_async()
-
-    def _has_module(self, name):
-        import importlib.util
-
-        return importlib.util.find_spec(name) is not None
-
-    def _missing(self):
-        missing = [
-            name for name in ('sam2', 'torch', 'torchvision')
-            if not self._has_module(name)
-        ]
-        if not Path(self.checkpoint).exists():
-            missing.append('checkpoint')
-        return missing
-
-    @staticmethod
-    def _setup_incomplete_error(missing):
-        return (
-            'PlotterForge setup is incomplete: missing '
-            + ', '.join(missing)
-            + '. Run setup-windows.bat on Windows or ./setup-macos.command on macOS.'
-        )
-
-    def _download_checkpoint(self):
-        import urllib.request
-
-        self.setup_state = 'downloading'
-        self.setup_progress = 0.0
-        target = Path(self.checkpoint)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        part = target.with_suffix(target.suffix + '.part')
-
-        def hook(blocks, block_size, total):
-            if total and total > 0:
-                self.setup_progress = min(1.0, blocks * block_size / total)
-
-        urllib.request.urlretrieve(self.checkpoint_url, part, reporthook=hook)
-        part.replace(target)
-        self.setup_progress = 1.0
-
-    def _ensure_setup(self):
-        # Never install packages at runtime — that is the setup scripts' job.
-        # Missing modules are a hard, actionable error.
-        missing_modules = [
-            name for name in ('sam2', 'torch', 'torchvision')
-            if not self._has_module(name)
-        ]
-        if missing_modules:
-            raise RuntimeError(self._setup_incomplete_error(missing_modules))
-        # Checkpoint is a plain file: download it on demand when auto-setup is on.
-        if not Path(self.checkpoint).exists():
-            if self.auto_setup:
-                self._download_checkpoint()
-            else:
-                raise RuntimeError(self._setup_incomplete_error(['checkpoint']))
-        self.setup_state = 'ready'
-
-    def prepare_async(self):
-        """Run install/download in the background so status() can report progress
-        without blocking the request. No-op if already ready or in flight."""
-        if not self.auto_setup or self._predictor is not None:
-            return
-        with self._setup_lock:
-            if self._setup_thread and self._setup_thread.is_alive():
-                return
-            if self.setup_state == 'ready' and Path(self.checkpoint).exists():
-                return
-
-            def run():
-                try:
-                    self._ensure_setup()
-                except Exception as exc:  # surfaced via status()/setup_state
-                    self._error = str(exc)
-                    self.setup_state = 'error'
-
-            self._error = None
-            self._setup_thread = threading.Thread(target=run, daemon=True)
-            self._setup_thread.start()
-
-    @staticmethod
-    def _device_for(torch):
-        if torch.cuda.is_available():
-            return 'cuda'
-        mps = getattr(getattr(torch, 'backends', None), 'mps', None)
-        if mps is not None and mps.is_available():
-            return 'mps'
-        return 'cpu'
-
-    def _load(self):
-        if self._predictor is not None:
-            return self._predictor
-        if self._error:
-            raise RuntimeError(self._error)
-        try:
-            self._ensure_setup()
-            import numpy as np
-            import torch
-            from sam2.build_sam import build_sam2
-            from sam2.sam2_image_predictor import SAM2ImagePredictor
-
-            if not Path(self.checkpoint).exists():
-                raise RuntimeError(
-                    f'SAM 2 checkpoint not found at {self.checkpoint}. '
-                    'Set SAM2_CHECKPOINT or download sam2.1_hiera_tiny.pt.'
-                )
-            model = build_sam2(self.config, self.checkpoint, device=self._device_for(torch))
-            self._predictor = SAM2ImagePredictor(model)
-            self._np = np
-            self._torch = torch
-            return self._predictor
-        except Exception as exc:
-            self._error = str(exc)
-            raise RuntimeError(self._error) from exc
-
-    def status(self):
-        # Purely observational: never install, download, or start background
-        # setup. Report the current state; missing pieces are a setup-incomplete
-        # error pointing at the platform setup scripts.
-        if self._predictor is not None:
-            return {'available': True, 'backend': 'sam2', 'model': self.model,
-                    'models': list(self.MODELS), 'setup_state': 'ready', 'progress': 1.0}
-        missing = self._missing()
-        available = not missing and self._error is None
-        payload = {
-            'available': available,
-            'backend': 'sam2',
-            'model': self.model,
-            'models': list(self.MODELS),
-            'checkpoint': self.checkpoint,
-            'setup_state': 'ready' if available else self.setup_state,
-            'progress': round(self.setup_progress, 3),
-            'auto_setup': self.auto_setup,
-        }
-        if self._error:
-            payload['setup_state'] = 'error'
-            payload['error'] = self._error
-        elif missing:
-            payload['setup_state'] = 'error'
-            payload['error'] = self._setup_incomplete_error(missing)
-        return payload
-
-    def predict(self, image, positive_points, negative_points):
-        predictor = self._load()
-        np = self._np
-        torch = self._torch
-        labels = [1] * len(positive_points) + [0] * len(negative_points)
-        points = positive_points + negative_points
-        if not points:
-            raise ValueError('At least one positive point is required')
-        point_coords = np.array([[p['x'], p['y']] for p in points], dtype=np.float32)
-        point_labels = np.array(labels, dtype=np.int32)
-        with torch.inference_mode():
-            predictor.set_image(np.array(image.convert('RGB')))
-            masks, scores, _ = predictor.predict(
-                point_coords=point_coords,
-                point_labels=point_labels,
-                multimask_output=True,
-            )
-        index = int(np.argmax(scores)) if len(scores) else 0
-        mask = (masks[index].astype(np.uint8) * 255)
-        from PIL import Image
-
-        return Image.fromarray(mask, 'L')
+# LocalSam2Adapter lives in integrations/sam2.py — it manages model checkpoints,
+# downloads and neural-net loading, which is infrastructure rather than routing.
 
 def _get_segmentation_adapter():
-    global _segmentation_adapter
-    if _segmentation_adapter is None:
-        _segmentation_adapter = LocalSam2Adapter()
-    return _segmentation_adapter
+    if SESSION.segmentation_adapter is None:
+        # The default model comes from server settings; the adapter itself
+        # never reads server config.
+        SESSION.segmentation_adapter = LocalSam2Adapter(model=cfg.get('sam_model'))
+    return SESSION.segmentation_adapter
 
 def _clean_points(value):
     points = []
@@ -695,376 +568,33 @@ def _clear_last_proc_events():
 
 # ── SVG → polylines ───────────────────────────────────────────────────────────
 
-def _parse_length(val, default_mm):
-    """Parse SVG length string → mm."""
-    FACTORS = {'mm': 1, 'cm': 10, 'in': 25.4, 'px': 25.4 / 96,
-                'pt': 25.4 / 72, 'pc': 25.4 / 6}
-    s = str(val).strip()
-    for unit, f in FACTORS.items():
-        if s.endswith(unit):
-            try:
-                return float(s[:-len(unit)]) * f
-            except ValueError:
-                pass
-    try:
-        return float(s) * (25.4 / 96)   # assume px
-    except ValueError:
-        return default_mm
-
-class ArcPath(list):
-    """A polyline that may carry circular-arc metadata.
-
-    It behaves exactly like a ``list`` of (x, y) points everywhere (reordering,
-    estimation, resume accounting), but when ``arc`` is set the plot worker can
-    emit a single native Grbl ``G2`` instead of dozens of ``G1`` segments. If the
-    tag is ever lost the polygon points still draw the circle correctly.
-    """
-    arc = None  # {'cx', 'cy', 'r'} in machine mm, or None
-
-    def __reduce__(self):  # preserve `arc` across the pickle paths cache
-        return (_rebuild_path, (list(self), self.arc))
-
-
-def _rebuild_path(items, arc):
-    p = ArcPath(items)
-    p.arc = arc
-    return p
-
-
-def _clone(poly):
-    arc = getattr(poly, 'arc', None)
-    if arc is None:
-        return list(poly)
-    p = ArcPath(poly)
-    p.arc = arc
-    return p
-
-
-def _rev(poly):
-    arc = getattr(poly, 'arc', None)
-    if arc is not None:
-        p = ArcPath(poly)        # a circle reversed is the same circle
-        p.arc = arc
-        return p
-    return list(reversed(poly))
-
-
-def _circle_meta(element, se, px_to_mm):
-    """Return (cx, cy, r) in machine mm for a circular Circle/Ellipse, else None.
-
-    Fast path: svgelements already resolves transforms into the element's
-    cx/cy/rx/ry, so for a true circle we can skip the comparatively expensive
-    ``bbox()`` (which walks the flattened path). Anything non-circular,
-    degenerate, or non-finite falls back to the original bbox logic.
-    """
-    if not isinstance(element, (se.Circle, se.Ellipse)):
-        return None
-    try:
-        cx, cy = float(element.cx), float(element.cy)
-        rx, ry = float(element.rx), float(element.ry)
-        resolved = all(math.isfinite(v) for v in (cx, cy, rx, ry))
-    except (AttributeError, TypeError, ValueError):
-        resolved = False
-    if resolved and rx > 0 and ry > 0 and abs(rx - ry) <= 0.02 * max(rx, ry):
-        return cx * px_to_mm, -(cy * px_to_mm), ((rx + ry) / 2) * px_to_mm
-    try:
-        bb = element.bbox()
-    except Exception:
-        return None
-    if not bb:
-        return None
-    x0, y0, x1, y1 = bb
-    w_, h_ = x1 - x0, y1 - y0
-    if w_ <= 0 or h_ <= 0 or abs(w_ - h_) > 0.02 * max(w_, h_):
-        return None  # degenerate or non-circular (ellipse) -> let it flatten
-    cx = (x0 + x1) / 2 * px_to_mm
-    cy = -((y0 + y1) / 2) * px_to_mm
-    r = (w_ / 2) * px_to_mm
-    return cx, cy, r
-
+# Path flattening, reordering and estimation live in plotter/paths.py — pure
+# geometry with no Flask import. These thin wrappers bind this module's stop
+# event so every existing caller (including tests and profiling/, which pass
+# `respect_stop=False`) keeps working unchanged.
 
 def svg_to_polylines(svg_bytes, settings, on_progress=None, respect_stop=True):
-    """
-    Parse SVG → polylines in machine mm coords (X right, Y negative = down).
-    svgelements handles all transforms; coordinates come out as 96 dpi px.
-    Curves are sampled with direct float math (avoids seg.point() overhead).
-    on_progress(done, total) is called after each element.
-    """
-    try:
-        import svgelements as se
-    except ImportError:
-        raise RuntimeError('svgelements not installed. Run: uv add svgelements')
+    return _paths.svg_to_polylines(
+        svg_bytes, settings, on_progress=on_progress,
+        stop_event=_stop_event if respect_stop else None)
 
-    PX_TO_MM = 25.4 / 96
-    step_px  = float(settings.get('curve_step_mm', 0.5)) / PX_TO_MM
 
-    with tempfile.NamedTemporaryFile(suffix='.svg', delete=False) as f:
-        f.write(svg_bytes)
-        tmp = f.name
-    try:
-        svg_doc = se.SVG.parse(tmp)
-    finally:
-        os.unlink(tmp)
-
-    # Each drawable is paired with its active SVG clip-path polygons (Cavalry
-    # masks arrive as <clipPath> groups, which svgelements does not render).
-    drawable = list(iter_drawables_with_clips(svg_doc))
-    total_el = len(drawable)
-
-    polylines = []
-
-    for idx, (element, clip_levels) in enumerate(drawable):
-        if on_progress:
-            on_progress(idx, total_el)
-        if respect_stop and _stop_event.is_set():
-            raise RuntimeError('__stopped__')
-
-        # Export-only decorations (e.g. the page-background rect) never plot.
-        if (getattr(element, 'values', None) or {}).get('data-plot') == 'skip':
-            continue
-
-        if clip_levels:
-            try:
-                el_bbox = element.bbox()
-            except Exception:
-                el_bbox = None
-            clip_levels = prune_clip_levels(clip_levels, el_bbox)
-        # Clip polygons in machine mm (Y negative = down), matching the
-        # polyline coordinates built below.
-        mm_levels = [[[(x * PX_TO_MM, -(y * PX_TO_MM)) for x, y in ring] for ring in lv]
-                     for lv in clip_levels]
-
-        # True circles become a single native G2 arc at plot time. Keep a polygon
-        # of points for travel ordering / estimation / resume accounting, and tag
-        # it with the arc so the draw loop can replace the segments with one G2.
-        # A clipped circle can't stay a native arc — flatten and clip instead.
-        circ = None if mm_levels else _circle_meta(element, se, PX_TO_MM)
-        if circ is not None:
-            cx, cy, r = circ
-            m = min(48, max(12, int(2 * math.pi * r / max(1e-6, step_px * PX_TO_MM))))
-            pts = [(cx + r * math.cos(2 * math.pi * i / m),
-                    cy + r * math.sin(2 * math.pi * i / m)) for i in range(m + 1)]
-            ring = ArcPath(pts)
-            ring.arc = {'cx': cx, 'cy': cy, 'r': r}
-            polylines.append(ring)
-            continue
-
-        try:
-            segs = list(element.segments())
-        except Exception:
-            continue
-
-        el_polys = []
-        current = []
-        for seg in segs:
-            name = type(seg).__name__
-
-            if name == 'Move':
-                if len(current) >= 2:
-                    el_polys.append(current)
-                p = seg.end
-                current = [(p.x * PX_TO_MM, -(p.y * PX_TO_MM))]
-
-            elif name == 'Close':
-                if current:
-                    current.append(current[0])
-                if len(current) >= 2:
-                    el_polys.append(current)
-                current = []
-
-            elif name == 'Line':
-                # Straight line — plotter draws these natively, no sampling needed
-                p = seg.end
-                current.append((p.x * PX_TO_MM, -(p.y * PX_TO_MM)))
-
-            elif name == 'CubicBezier':
-                # Direct de Casteljau — avoids seg.point() overhead on slow ARM
-                x0, y0 = seg.start.x,    seg.start.y
-                x1, y1 = seg.control1.x, seg.control1.y
-                x2, y2 = seg.control2.x, seg.control2.y
-                x3, y3 = seg.end.x,      seg.end.y
-                chord = ((x3-x0)**2 + (y3-y0)**2) ** 0.5
-                n = max(1, int(chord * 1.5 / step_px))
-                for i in range(1, n + 1):
-                    t = i / n; mt = 1.0 - t
-                    b0 = mt*mt*mt; b1 = 3*mt*mt*t; b2 = 3*mt*t*t; b3 = t*t*t
-                    current.append((
-                        (b0*x0 + b1*x1 + b2*x2 + b3*x3) * PX_TO_MM,
-                        -(b0*y0 + b1*y1 + b2*y2 + b3*y3) * PX_TO_MM,
-                    ))
-
-            elif name == 'QuadraticBezier':
-                x0, y0 = seg.start.x,   seg.start.y
-                x1, y1 = seg.control.x, seg.control.y
-                x2, y2 = seg.end.x,     seg.end.y
-                chord = ((x2-x0)**2 + (y2-y0)**2) ** 0.5
-                n = max(1, int(chord * 1.5 / step_px))
-                for i in range(1, n + 1):
-                    t = i / n; mt = 1.0 - t
-                    b0 = mt*mt; b1 = 2*mt*t; b2 = t*t
-                    current.append((
-                        (b0*x0 + b1*x1 + b2*x2) * PX_TO_MM,
-                        -(b0*y0 + b1*y1 + b2*y2) * PX_TO_MM,
-                    ))
-
-            else:
-                # Arc or unknown — fall back to svgelements
-                try:
-                    seg_len = seg.length()
-                except Exception:
-                    seg_len = step_px
-                n = max(1, int(seg_len / step_px))
-                for i in range(1, n + 1):
-                    p = seg.point(i / n)
-                    current.append((p.x * PX_TO_MM, -(p.y * PX_TO_MM)))
-
-        if len(current) >= 2:
-            el_polys.append(current)
-
-        if mm_levels:
-            # Rings within a level union (multi-shape clipPath); levels intersect
-            # (nested clip-path groups). ponytail: overlapping rings in one level
-            # may duplicate sub-segments; dedupe if that ever shows on paper.
-            for pl in el_polys:
-                pieces = [pl]
-                for lv in mm_levels:
-                    pieces = [sub for p in pieces for ring in lv
-                              for sub in clip_polyline_polygon(p, ring)]
-                polylines.extend(p for p in pieces if len(p) >= 2)
-        else:
-            polylines.extend(el_polys)
-
-    if on_progress:
-        on_progress(total_el, total_el)
-
-    try:
-        merge_tol = float((settings or {}).get('merge_tolerance_mm', 0) or 0)
-    except (TypeError, ValueError):
-        merge_tol = 0.0
-    if merge_tol > 0:
-        from engine.chain import chain_polylines
-        polylines = chain_polylines(polylines, merge_tol)
-
-    reordering = _reordering_mode(settings)
-    if reordering != 'none':
-        polylines = _reorder(polylines, reordering)
-
-    return polylines
-
-def _reordering_mode(settings):
-    """Normalize legacy numeric and current named reordering settings."""
-    raw = (settings or {}).get('reordering', DEFAULTS['reordering'])
-    if isinstance(raw, bool):
-        return 'nearest' if raw else 'none'
-    if isinstance(raw, (int, float)):
-        return {0: 'none', 1: 'nearest', 2: 'nearest_reversible', 3: 'two_opt'}.get(int(raw), 'nearest')
-    key = str(raw).strip().lower().replace('-', '_').replace(' ', '_')
-    aliases = {
-        '0': 'none',
-        'off': 'none',
-        'false': 'none',
-        'preserve': 'none',
-        '1': 'nearest',
-        'nearest_neighbor': 'nearest',
-        'nearest_neighbour': 'nearest',
-        'nearest': 'nearest',
-        '2': 'nearest_reversible',
-        'nearest_reverse': 'nearest_reversible',
-        'nearest_reversible': 'nearest_reversible',
-        'reversible': 'nearest_reversible',
-        '3': 'two_opt',
-        '2opt': 'two_opt',
-        '2_opt': 'two_opt',
-        'twoopt': 'two_opt',
-        'two_opt': 'two_opt',
-    }
-    return aliases.get(key, 'nearest')
-
-def _reorder(polylines, mode='nearest'):
-    """Reorder paths to reduce pen-up travel."""
-    if not polylines:
-        return polylines
-    mode = _reordering_mode({'reordering': mode})
-    if mode == 'none':
-        return [_clone(poly) for poly in polylines]
-    if mode == 'nearest_reversible':
-        return _reorder_nearest_reversible(polylines)
-    if mode == 'two_opt':
-        return _reorder_two_opt(polylines)
-    return _reorder_nearest(polylines)
-
-def _reorder_nearest(polylines):
-    # Vectorised greedy nearest-neighbour (GPU for very dense drawings). Identical
-    # tour to the old O(n^2) python loop; ~7x faster at a few thousand dots.
-    if len(polylines) < 2:
-        return list(polylines)
-    order = accel.greedy_nearest_order([p[0] for p in polylines],
-                                       [p[-1] for p in polylines])
-    return [polylines[i] for i in order]
-
-def _reorder_nearest_reversible(polylines):
-    remaining = [_clone(poly) for poly in polylines]
-    ordered = []
-    pos = (0.0, 0.0)
-    while remaining:
-        best = None
-        for i, poly in enumerate(remaining):
-            start_d = _dist2(pos, poly[0])
-            end_d = _dist2(pos, poly[-1])
-            candidate = (min(start_d, end_d), i, end_d < start_d)
-            if best is None or candidate < best:
-                best = candidate
-        _, idx, reverse = best
-        poly = remaining.pop(idx)
-        if reverse:
-            poly = _rev(poly)
-        ordered.append(poly)
-        pos = poly[-1]
-    return ordered
-
-def _reorder_two_opt(polylines):
-    ordered = _reorder_nearest_reversible(polylines)
-    n = len(ordered)
-    if n < 3:
-        return ordered
-
-    # A 2-opt pass over open paths. Reversing a route slice also reverses each
-    # path so the pen-down drawing direction remains continuous through the slice.
-    max_passes = 2
-    window = n if n <= 400 else 250
-    origin = (0.0, 0.0)
-    for _ in range(max_passes):
-        improved = False
-        for i in range(n - 1):
-            before = origin if i == 0 else ordered[i - 1][-1]
-            start_i = ordered[i][0]
-            limit = min(n, i + window + 1)
-            for k in range(i + 1, limit):
-                after = origin if k == n - 1 else ordered[k + 1][0]
-                old = _dist2(before, start_i) + _dist2(ordered[k][-1], after)
-                new = _dist2(before, ordered[k][-1]) + _dist2(start_i, after)
-                if new + 1e-9 < old:
-                    ordered[i:k + 1] = [_rev(poly) for poly in reversed(ordered[i:k + 1])]
-                    improved = True
-                    break
-            if improved:
-                break
-        if not improved:
-            break
-    return ordered
-
-def _dist2(a, b):
-    return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
-
-def _dist(a, b):
-    return math.sqrt(_dist2(a, b))
+# Re-exported so existing `server.X` references (tests included) keep resolving.
+# Estimation (_estimate_polylines and friends) stayed here: it reads plot
+# settings and is only meaningful alongside the job model.
+ArcPath = _paths.ArcPath
+_reorder = _paths._reorder
+_reordering_mode = _paths._reordering_mode
+_parse_length = _paths._parse_length
+_circle_meta = _paths._circle_meta
+_dist = _paths._dist
 
 def _placed_polylines(svg_bytes, settings, on_progress=None, placement=None,
                       respect_stop=True):
     polylines = svg_to_polylines(
         svg_bytes, settings, on_progress=on_progress, respect_stop=respect_stop
     )
-    place = _placement if placement is None else placement
+    place = SESSION.placement if placement is None else placement
     ox, oy = place.get('x', 0.0), place.get('y', 0.0)
     if ox or oy:
         polylines = [_shift_poly(poly, ox, oy) for poly in polylines]
@@ -1267,7 +797,7 @@ def _delete_plot_job():
 def _pen_order():
     """Enabled pens in list order, as (name, colour) — the multi-pen plot order."""
     try:
-        return [(p.name, p.colour) for p in _project.drawing_set.active()]
+        return [(p.name, p.colour) for p in SESSION.project.drawing_set.active()]
     except Exception:
         return []
 
@@ -1363,146 +893,26 @@ def _plot_job_public(job):
 
 # ponytail: test-only Grbl stub so plot/manual flows run in e2e without hardware.
 # Gated on PLOTTER_FAKE_SERIAL; never touches the real serial path in production.
-_FAKE_SERIAL_WRITES = []  # decoded command lines captured for test assertions (K7)
+# Grbl transport (open_serial, PlotterConn, the fake device and the port lock)
+# lives in plotter/grbl.py. These bind this module's stop event and event stream
+# so existing callers — and the tests that reach for server.X — are unchanged.
+
+SerialBusy = _grbl.SerialBusy
+_FakeGrbl = _grbl._FakeGrbl
+open_serial = _grbl.open_serial
+_serial_lock = _grbl._serial_lock          # same Lock object, not a copy
+_FAKE_SERIAL_WRITES = _grbl.FAKE_SERIAL_WRITES  # same list object, so .clear() works
+_SERIAL_ACQUIRE_TIMEOUT = _grbl.ACQUIRE_TIMEOUT
 
 
-class _FakeGrbl:
-    """Minimal pyserial stand-in that speaks just enough Grbl to satisfy
-    PlotterConn / the /api/manual handler: every command line gets an 'ok',
-    and a '?' status query gets an Idle status report."""
+def PlotterConn(port, settings):
+    """Open the plotter, wired to this server's stop event and log stream."""
+    return _grbl.PlotterConn(
+        port, settings,
+        stop_event=_stop_event,
+        log=lambda msg: emit('log', msg=msg),
+    )
 
-    def __init__(self):
-        self._out = bytearray()
-
-    def write(self, data):
-        if data == b'\x18':  # soft-reset: no reply expected
-            return len(data)
-        for line in bytes(data).decode('utf-8', 'replace').splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            _FAKE_SERIAL_WRITES.append(line)
-            if line == '?':
-                self._out += b'<Idle|MPos:0.000,0.000,0.000|FS:0,0>\r\n'
-            else:
-                self._out += b'ok\r\n'
-        return len(data)
-
-    def readline(self):
-        nl = self._out.find(b'\n')
-        if nl < 0:
-            chunk, self._out = bytes(self._out), bytearray()
-            return chunk
-        chunk, self._out = bytes(self._out[:nl + 1]), self._out[nl + 1:]
-        return chunk
-
-    def read(self, n=1):
-        chunk, self._out = bytes(self._out[:n]), self._out[n:]
-        return chunk
-
-    @property
-    def in_waiting(self):
-        return len(self._out)
-
-    def close(self):
-        pass
-
-
-def open_serial(port, timeout=0.1):
-    """Open a plotter connection.
-
-    Accepts a local device path ('/dev/ttyACM0', '/Users/me/.idraw-tty') or a
-    pyserial URL — notably 'socket://HOST:PORT' to reach a plotter shared over
-    the network (e.g. the Pi's socat bridge at socket://100.92.241.24:4000).
-    """
-    if os.environ.get('PLOTTER_FAKE_SERIAL'):
-        return _FakeGrbl()
-    if '://' in str(port):
-        return serial.serial_for_url(port, baudrate=115200, timeout=timeout)
-    return serial.Serial(port, 115200, timeout=timeout)
-
-
-class PlotterConn:
-    def __init__(self, port, settings):
-        self.ser = open_serial(port, timeout=0.1)
-        self.cfg = settings
-        time.sleep(2)
-        self.ser.read(self.ser.in_waiting or 0)
-
-    def close(self):
-        try:
-            self.ser.close()
-        except Exception:
-            pass
-
-    def _send(self, cmd, timeout=60):
-        self.ser.write((cmd + '\n').encode())
-        t0 = time.time()
-        while time.time() - t0 < timeout:
-            if _stop_event.is_set():
-                self.ser.write(b'\x18')  # Grbl soft-reset: clears motion queue instantly
-                raise RuntimeError('__stopped__')
-            line = self.ser.readline().decode('utf-8', 'replace').strip()
-            if not line:
-                continue
-            if line.lower() == 'ok':
-                return
-            emit('log', msg=f'{cmd} → {line}')
-            if 'ALARM' in line or 'error' in line:
-                raise RuntimeError(f'Grbl: {line}')
-        raise TimeoutError(f'No ok for: {cmd!r}')
-
-    def home(self):
-        self._send('$X', timeout=5)
-        self.ser.write(b'$H\n')
-        t0 = time.time()
-        while time.time() - t0 < 30:
-            if _stop_event.is_set():
-                self.ser.write(b'\x18')
-                raise RuntimeError('__stopped__')
-            line = self.ser.readline().decode('utf-8', 'replace').strip()
-            if not line:
-                continue
-            emit('log', msg=f'[homing] {line}')
-            if line.lower() == 'ok':
-                return
-            if 'ALARM' in line or 'error' in line:
-                raise RuntimeError(f'Homing: {line}')
-        raise TimeoutError('Homing timed out')
-
-    def init(self):
-        self._send('G21')
-        self._send('G90')
-
-    def pen_up(self):
-        z = self.cfg['pen_pos_up']
-        r = self.cfg['pen_rate_raise']
-        self._send(f'G00 Z{z} F{r}')
-        d = self.cfg['pen_delay_up']
-        if d > 0:
-            self._send(f'G04 P{d / 1000:.3f}')
-
-    def pen_down(self):
-        z = self.cfg['pen_pos_down']
-        r = self.cfg['pen_rate_lower']
-        self._send(f'G00 Z{z} F{r}')
-        d = self.cfg['pen_delay_down']
-        if d > 0:
-            self._send(f'G04 P{d / 1000:.3f}')
-
-    def move(self, x, y):
-        self._send(f'G00 X{x:.3f} Y{y:.3f} F{self.cfg["speed_penup"]}')
-
-    def draw(self, x, y):
-        self._send(f'G01 X{x:.3f} Y{y:.3f} F{self.cfg["speed_pendown"]}')
-
-    def arc(self, cx, cy, r):
-        """Draw a full circle as one native Grbl G2.
-
-        Assumes the pen is already down at the ring's start point (cx + r, cy),
-        so the centre offset is I=-r, J=0 and the move returns to the start.
-        """
-        self._send(f'G02 I{-r:.3f} J0 F{self.cfg["speed_pendown"]}')
 
 # ── Plot worker ───────────────────────────────────────────────────────────────
 
@@ -1520,14 +930,8 @@ def _plot_worker(job, request_id=None):
         w.set(port=settings.get('port'))
         _checkpoint_plot_job(job, status='running')
 
-        emit('state', state='homing')
-        plotter = PlotterConn(settings['port'], settings)
-        emit('log', msg='Homing…')
-        plotter.home()
-        plotter.init()
-        plotter.pen_up()
-        emit('log', msg='Homed. Parsing SVG…')
         emit('state', state='parsing')
+        emit('log', msg='Parsing SVG…')
 
         def on_parse_progress(done, total):
             emit('progress', done=done, total=total)
@@ -1540,6 +944,19 @@ def _plot_worker(job, request_id=None):
             emit('error', msg='No paths found in SVG.')
             w.emit('error', level=logging.ERROR, error='No paths found in SVG.')
             return
+
+        # Claim the port only once there is something to draw. Parsing a complex
+        # drawing takes minutes, and holding an idle connection across it locks
+        # out /api/manual for no reason — and, on the no-paths path above, used
+        # to open and home the plotter just to close it again. Matches the
+        # ordering _plot_worker_multipen already uses.
+        emit('state', state='homing')
+        plotter = PlotterConn(settings['port'], settings)
+        emit('log', msg='Homing…')
+        plotter.home()
+        plotter.init()
+        plotter.pen_up()
+        emit('log', msg='Homed.')
 
         copies = max(1, int(settings.get('copies', 1) or 1))
         segments_by_path = [max(0, len(poly) - 1) for poly in polylines]
@@ -1877,7 +1294,7 @@ def _plot_worker_multipen(job, request_id=None):
 
 # ── Routes ────────────────────────────────────────────────────────────────────
 
-SPA_DIR = Path(app.static_folder) / 'app'
+SPA_DIR = Path(__file__).resolve().parent / 'static' / 'app'
 
 _FAVICON = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">'
@@ -1888,20 +1305,27 @@ _FAVICON = (
     '</svg>'
 )
 
-@app.route('/favicon.ico')
+@routes.route('/favicon.ico')
 def favicon():
     return Response(_FAVICON, mimetype='image/svg+xml',
                    headers={'Cache-Control': 'max-age=86400'})
 
-@app.route('/')
+@routes.route('/')
 def index():
     spa = SPA_DIR / 'index.html'
     if spa.exists():
         return send_file(spa)
-    # Fallback to the legacy template until the SPA is built.
-    return render_template('index.html', cfg=cfg)
+    # The 725-line Jinja fallback client that used to live here is gone. It was
+    # superseded by the Svelte SPA (which is committed prebuilt, so it is always
+    # present in a real install), and it was the last reader of the removed
+    # paper_width/paper_height settings. A missing SPA now means a broken build,
+    # and should say so rather than silently serve a different application.
+    return Response(
+        'PlotterForge UI is not built. Run the setup script for your OS, or '
+        '`cd frontend && npm run build`.',
+        status=503, mimetype='text/plain')
 
-@app.route('/api/upload', methods=['POST'])
+@routes.route('/api/upload', methods=['POST'])
 def upload():
     f = request.files.get('file')
     if not f:
@@ -1925,8 +1349,6 @@ def upload():
 # session (new script window = new session id) may not silently overwrite an
 # existing layer: the frame is parked here until the user decides in the app —
 # continue on the existing layer, start a new one, or ignore the session.
-_cavalry_pending = None    # {'session': str, 'svg': str}
-_cavalry_dismissed = None  # session id the user chose to ignore
 
 def _cavalry_layers(comp):
     return [l for l in comp.layers if l.source.get('bridge') == 'cavalry']
@@ -1949,14 +1371,13 @@ def _cavalry_arm(comp, layer):
     for other in _cavalry_layers(comp):
         other.source['live'] = other is layer
 
-@app.route('/api/cavalry', methods=['POST'])
+@routes.route('/api/cavalry', methods=['POST'])
 def cavalry_bridge():
     """Live bridge: Cavalry posts the current frame's SVG on scene changes.
 
     Cheap by design — store + dirty-flag + SSE emit; the heavy recompose stays
     deferred to plot/estimate/export like every other layer mutation.
     """
-    global _cavalry_pending
     raw = request.get_data(as_text=True)
     if '<svg' not in raw:
         return jsonify(error='Body must be an SVG document'), 400
@@ -1971,35 +1392,34 @@ def cavalry_bridge():
         # session None = layer just armed via ＋ Cavalry: adopt the first poster.
         layer.source['session'] = session
         _cavalry_apply(layer, svg)
-        _project.save_composition_layers()
+        SESSION.project.save_composition_layers()
         _sync_current_svg_from_composition()
         emit('cavalry', session=session)
         return jsonify(ok=True, layer_id=layer.id)
     # New Cavalry session (or no capture layer): park the frame (latest wins)
     # and ask the user. Re-emit on every post so a freshly opened SPA still
     # gets the prompt; dismissed sessions stay silent.
-    _cavalry_pending = {'session': session, 'svg': svg}
-    if session != _cavalry_dismissed:
+    SESSION.cavalry_pending = {'session': session, 'svg': svg}
+    if session != SESSION.cavalry_dismissed:
         target = layer or next(reversed(_cavalry_layers(comp)), None)
         emit('cavalry_session', session=session,
              layer_id=target.id if target else None,
              layer_name=target.name if target else None)
     return jsonify(pending=True), 202
 
-@app.route('/api/cavalry/session', methods=['POST'])
+@routes.route('/api/cavalry/session', methods=['POST'])
 def cavalry_session():
     """User's answer to the reconnect prompt: continue / new layer / ignore."""
-    global _cavalry_pending, _cavalry_dismissed
     action = (request.json or {}).get('action')
     if action not in ('new', 'continue', 'dismiss'):
         return jsonify(error='action must be new, continue, or dismiss'), 400
-    if _cavalry_pending is None:
+    if SESSION.cavalry_pending is None:
         return jsonify(error='No pending Cavalry session'), 409
     comp = _composition()
-    session, svg = _cavalry_pending['session'], _cavalry_pending['svg']
+    session, svg = SESSION.cavalry_pending['session'], SESSION.cavalry_pending['svg']
     if action == 'dismiss':
-        _cavalry_dismissed = session
-        _cavalry_pending = None
+        SESSION.cavalry_dismissed = session
+        SESSION.cavalry_pending = None
         return jsonify(ok=True)
     if action == 'new':
         layer = comp.add_layer(
@@ -2013,36 +1433,35 @@ def cavalry_session():
         layer.source.update(live=True, session=session)
         _cavalry_apply(layer, svg)
     _cavalry_arm(comp, layer)
-    _cavalry_pending = None
-    _cavalry_dismissed = None
-    _project.save_composition_layers()
+    SESSION.cavalry_pending = None
+    SESSION.cavalry_dismissed = None
+    SESSION.project.save_composition_layers()
     _sync_current_svg_from_composition()
     emit('cavalry', session=layer.source.get('session'))
     return jsonify(ok=True, layer_id=layer.id, composition=_composition_payload())
 
-@app.route('/api/cavalry/reconnect', methods=['POST'])
+@routes.route('/api/cavalry/reconnect', methods=['POST'])
 def cavalry_reconnect():
     """Re-arm a Cavalry layer as the live capture target, even after the user
     dismissed its session. Clears the dismissal and unbinds the session so the
     next incoming frame (from whatever script is posting) binds to this layer;
     if a frame is already parked, adopt it immediately."""
-    global _cavalry_pending, _cavalry_dismissed
     layer_id = (request.json or {}).get('layer_id')
     comp = _composition()
     layer = next((l for l in _cavalry_layers(comp) if l.id == layer_id), None)
     if layer is None:
         return jsonify(error='No such Cavalry layer'), 404
-    _cavalry_dismissed = None
+    SESSION.cavalry_dismissed = None
     layer.source.update(live=True, session=None)
     _cavalry_arm(comp, layer)
     captured = False
-    if _cavalry_pending is not None:
+    if SESSION.cavalry_pending is not None:
         # A dismissed session may still be posting — adopt its latest frame now.
-        layer.source['session'] = _cavalry_pending['session']
-        _cavalry_apply(layer, _cavalry_pending['svg'])
-        _cavalry_pending = None
+        layer.source['session'] = SESSION.cavalry_pending['session']
+        _cavalry_apply(layer, SESSION.cavalry_pending['svg'])
+        SESSION.cavalry_pending = None
         captured = True
-    _project.save_composition_layers()
+    SESSION.project.save_composition_layers()
     _sync_current_svg_from_composition()
     emit('cavalry', session=layer.source.get('session'))
     # captured=True → a frame was waiting and is now live; False → armed and
@@ -2050,25 +1469,24 @@ def cavalry_reconnect():
     return jsonify(ok=True, layer_id=layer.id, captured=captured,
                    composition=_composition_payload())
 
-@app.route('/api/placement', methods=['POST'])
+@routes.route('/api/placement', methods=['POST'])
 def placement_route():
-    global _placement
     data = request.json or {}
-    _placement = {
+    SESSION.placement = {
         'x': float(data.get('x', 0)),
         'y': float(data.get('y', 0)),
     }
     return jsonify(ok=True)
 
-@app.route('/api/plot/estimate')
+@routes.route('/api/plot/estimate')
 def plot_estimate():
     _ensure_current_svg()
-    if _current_svg is None:
+    if SESSION.current_svg is None:
         return jsonify(error='No SVG loaded'), 400
     try:
         settings = cfg.copy()
         polylines = _placed_polylines(
-            _current_svg, settings, placement={'x': 0.0, 'y': 0.0}, respect_stop=False
+            SESSION.current_svg, settings, placement={'x': 0.0, 'y': 0.0}, respect_stop=False
         )
         if not polylines:
             return jsonify(error='No paths found in SVG.'), 400
@@ -2076,23 +1494,23 @@ def plot_estimate():
     except Exception as exc:
         return jsonify(error=str(exc)), 500
 
-@app.route('/api/plot/job')
+@routes.route('/api/plot/job')
 def plot_job_route():
     return jsonify(_plot_job_public(_load_plot_job()))
 
-@app.route('/api/plot/pens')
+@routes.route('/api/plot/pens')
 def plot_pens_route():
     """Pens detected in the current drawing, in plot order, for the pre-plot
     confirm window. ``multi`` is True only when >1 pen has paths."""
     _ensure_current_svg()
-    if _current_svg is None:
+    if SESSION.current_svg is None:
         return jsonify(error='No SVG loaded'), 400
-    split = _split_svg_pens(_current_svg)
+    split = _split_svg_pens(SESSION.current_svg)
     pens = [{'name': p['name'], 'colour': p['colour'], 'shapes': p['shapes']}
             for p in split]
     return jsonify(ok=True, multi=len(pens) > 1, pens=pens)
 
-@app.route('/api/plot/preview-paths')
+@routes.route('/api/plot/preview-paths')
 def plot_preview_paths():
     """Ordered polylines (plot order) for the preview emulator, per pen.
 
@@ -2101,11 +1519,11 @@ def plot_preview_paths():
     speed changes don't need a round trip. Coords in mm, machine convention
     (Y negative = down), rounded to 2 decimals."""
     _ensure_current_svg()
-    if _current_svg is None:
+    if SESSION.current_svg is None:
         return jsonify(error='No SVG loaded'), 400
     try:
         settings = cfg.copy()
-        split = _split_svg_pens(_current_svg)
+        split = _split_svg_pens(SESSION.current_svg)
         # Mirror _create_plot_job exactly: only a >1-pen drawing plots per pen.
         # A single-pen drawing plots the whole composed SVG — where crop/mask are
         # already baked into geometry — so preview geometry matches what actually
@@ -2115,9 +1533,9 @@ def plot_preview_paths():
             entries = [(p['name'], p['colour'], p['svg'].encode('utf-8'))
                        for p in split]
         elif split:
-            entries = [(split[0]['name'], split[0]['colour'], _current_svg)]
+            entries = [(split[0]['name'], split[0]['colour'], SESSION.current_svg)]
         else:
-            entries = [('Pen', '#000000', _current_svg)]
+            entries = [('Pen', '#000000', SESSION.current_svg)]
         pens = []
         found_any = False
         for name, colour, svg_bytes in entries:
@@ -2143,35 +1561,35 @@ def plot_preview_paths():
     except Exception as exc:
         return jsonify(error=str(exc)), 500
 
-@app.route('/api/plot/confirm-pen', methods=['POST'])
+@routes.route('/api/plot/confirm-pen', methods=['POST'])
 def confirm_pen_route():
     """Operator confirmed the pen swap — unblock the waiting multi-pen worker."""
     _pen_change_event.set()
     return jsonify(ok=True)
 
-@app.route('/api/plot', methods=['POST'])
+@routes.route('/api/plot', methods=['POST'])
 def plot():
     global _plot_thread, _stop_event
-    with _operation_lock:
+    with SESSION.lock:
         _ensure_current_svg()
-        if _current_svg is None:
+        if SESSION.current_svg is None:
             return jsonify(error='No SVG loaded'), 400
         if _plot_thread and _plot_thread.is_alive():
             return jsonify(error='Already plotting'), 400
         _reset_events('state')
         _stop_event.clear()
         _pen_change_event.clear()
-        job = _create_plot_job(_current_svg, cfg.copy(), {'x': 0.0, 'y': 0.0})
+        job = _create_plot_job(SESSION.current_svg, cfg.copy(), {'x': 0.0, 'y': 0.0})
         _plot_thread = threading.Thread(
             target=_plot_worker, args=(job, g.request_id), daemon=True
         )
         _plot_thread.start()
         return jsonify(ok=True, job=_plot_job_public(job))
 
-@app.route('/api/plot/resume', methods=['POST'])
+@routes.route('/api/plot/resume', methods=['POST'])
 def resume_plot():
     global _plot_thread, _stop_event
-    with _operation_lock:
+    with SESSION.lock:
         job = _normalised_plot_job(_load_plot_job())
         public = _plot_job_public(job)
         if not public.get('exists'):
@@ -2189,21 +1607,21 @@ def resume_plot():
         _plot_thread.start()
         return jsonify(ok=True, job=_plot_job_public(job))
 
-@app.route('/api/plot/discard', methods=['POST'])
+@routes.route('/api/plot/discard', methods=['POST'])
 def discard_plot_job():
     if _plot_thread and _plot_thread.is_alive():
         return jsonify(error='Cannot discard while plotting'), 400
     _delete_plot_job()
     return jsonify(ok=True)
 
-@app.route('/api/stop', methods=['POST'])
+@routes.route('/api/stop', methods=['POST'])
 def stop_plot():
     _stop_event.set()
     emit('state', state='idle')
     emit('log', msg='Stopped by user.')
     return jsonify(ok=True)
 
-@app.route('/api/stream')
+@routes.route('/api/stream')
 def stream():
     def generate():
         q = _subscribe_events()
@@ -2224,69 +1642,24 @@ def stream():
 
 # ── Projects ────────────────────────────────────────────────────────────────
 
-@app.route('/api/projects')
-def api_projects():
-    return jsonify(projects=project_mod.list_projects(), current=_project_public(_project))
+project_routes = create_project_routes(
+    ProjectRouteDeps(
+        session=SESSION,
+        project_store=project_mod,
+        project_public=_project_public,
+        transition_blocked=_project_transition_blocked,
+        switch_project=_switch_project,
+    )
+)
 
-@app.route('/api/projects', methods=['POST'])
-def api_project_create():
-    with _operation_lock:
-        blocked = _project_transition_blocked()
-        if blocked:
-            return blocked
-        name = (request.json or {}).get('name') or 'Untitled'
-        p = project_mod.create_project(name)
-        _switch_project(p.id)
-        return jsonify(ok=True, current=_project_public(_project), projects=project_mod.list_projects())
-
-@app.route('/api/projects/<pid>/open', methods=['POST'])
-def api_project_open(pid):
-    with _operation_lock:
-        if not (project_mod.PROJECTS_DIR / pid / 'project.json').exists():
-            return jsonify(error='Unknown project'), 404
-        blocked = _project_transition_blocked()
-        if blocked:
-            return blocked
-        _switch_project(pid)
-        return jsonify(ok=True, current=_project_public(_project), projects=project_mod.list_projects())
-
-@app.route('/api/projects/<pid>', methods=['PATCH'])
-def api_project_rename(pid):
-    name = str((request.json or {}).get('name') or '').strip() or 'Untitled'
-    if pid == _project.id:
-        _project.name = name
-        _project.save()
-    elif (project_mod.PROJECTS_DIR / pid / 'project.json').exists():
-        p = Project.load(pid)
-        p.name = name
-        p.save()
-    else:
-        return jsonify(error='Unknown project'), 404
-    return jsonify(ok=True, current=_project_public(_project), projects=project_mod.list_projects())
-
-@app.route('/api/projects/<pid>', methods=['DELETE'])
-def api_project_delete(pid):
-    with _operation_lock:
-        if pid == _project.id:
-            blocked = _project_transition_blocked()
-            if blocked:
-                return blocked
-        project_mod.delete_project(pid)
-        if pid == _project.id:
-            remaining = project_mod.list_projects()
-            next_id = (remaining[0]['id'] if remaining
-                       else project_mod.create_project('Untitled').id)
-            _switch_project(next_id)
-        return jsonify(ok=True, current=_project_public(_project), projects=project_mod.list_projects())
-
-@app.route('/api/composition')
+@routes.route('/api/composition')
 def api_composition():
     _sync_current_svg_from_composition()
     return jsonify(
         composition=_composition_payload(),
     )
 
-@app.route('/api/composition/layers/<layer_id>', methods=['PATCH'])
+@routes.route('/api/composition/layers/<layer_id>', methods=['PATCH'])
 def api_composition_layer(layer_id):
     data = request.json or {}
     layer = _layer_by_id(layer_id)
@@ -2310,10 +1683,10 @@ def api_composition_layer(layer_id):
         layer.mask = _validate_mask(data['mask'])
     if 'region_id' in data:
         region_id = data.get('region_id') or None
-        if region_id and _project.get_region(region_id) is None:
+        if region_id and SESSION.project.get_region(region_id) is None:
             return jsonify(error='Unknown region'), 404
         layer.region_id = region_id
-        region = _project.get_region(region_id)
+        region = SESSION.project.get_region(region_id)
         layer.occlusion_mask = _region_occlusion_mask(region, layer) if region else None
         _mark_layer_style_stale(layer)
     if 'display_mode' in data:
@@ -2338,7 +1711,7 @@ def api_composition_layer(layer_id):
         layer.pathfinding_style = style
     if data.get('selected'):
         _composition().selected_layer_id = layer.id
-    _project.save_composition_layers()
+    SESSION.project.save_composition_layers()
     _sync_current_svg_from_composition()
     return jsonify(
         ok=True,
@@ -2365,7 +1738,7 @@ def _validate_mask(value):
     raise ValueError(f'Unknown mask type: {kind!r}')
 
 
-@app.route('/api/composition/layers/<layer_id>/crop-to-content', methods=['POST'])
+@routes.route('/api/composition/layers/<layer_id>/crop-to-content', methods=['POST'])
 def api_crop_to_content(layer_id):
     from engine.layer_clip import layer_content_bbox
     layer = next((l for l in _composition().layers if l.id == layer_id), None)
@@ -2380,32 +1753,32 @@ def api_crop_to_content(layer_id):
     x1 = min(float(layer.width), x1)
     y1 = min(float(layer.height), y1)
     layer.crop = {'x': x0, 'y': y0, 'width': max(0.0, x1 - x0), 'height': max(0.0, y1 - y0)}
-    _project.save_composition_layers()
+    SESSION.project.save_composition_layers()
     _sync_current_svg_from_composition()
     return jsonify(ok=True, composition=_composition_payload())
 
-@app.route('/api/composition/layers/<layer_id>/duplicate', methods=['POST'])
+@routes.route('/api/composition/layers/<layer_id>/duplicate', methods=['POST'])
 def api_duplicate_layer(layer_id):
     layer = _composition().duplicate_layer(layer_id)
     if not layer:
         return jsonify(error='Unknown layer'), 404
-    _project.save_composition_layers()
+    SESSION.project.save_composition_layers()
     _sync_current_svg_from_composition()
     return jsonify(
         ok=True,
         composition=_composition_payload(),
     )
 
-@app.route('/api/composition/new-layer', methods=['POST'])
+@routes.route('/api/composition/new-layer', methods=['POST'])
 def api_new_layer():
     # Clear the selection so the next generate / pathfinding / upload creates a
     # fresh layer instead of replacing the current one.
     _composition().selected_layer_id = None
-    _project.save_composition_layers()
+    SESSION.project.save_composition_layers()
     _sync_current_svg_from_composition()
     return jsonify(ok=True, composition=_composition_payload())
 
-@app.route('/api/composition/add-layer', methods=['POST'])
+@routes.route('/api/composition/add-layer', methods=['POST'])
 def api_add_layer():
     # Create a real, selectable empty path-finding layer the size of the page.
     # The floating Path Finding window then fills it via /pathfinding/generate.
@@ -2421,18 +1794,17 @@ def api_add_layer():
     name = (data.get('name') or '').strip() or f'Layer {len(comp.layers) + 1}'
     layer = comp.add_layer(svg, name, 'pathfinding', {})
     region_id = data.get('region_id') or None
-    if region_id and _project.get_region(region_id):
+    if region_id and SESSION.project.get_region(region_id):
         layer.region_id = region_id
-    _project.save_composition_layers()
+    SESSION.project.save_composition_layers()
     _sync_current_svg_from_composition()
     return jsonify(ok=True, composition=_composition_payload())
 
-@app.route('/api/composition/cavalry-layer', methods=['POST'])
+@routes.route('/api/composition/cavalry-layer', methods=['POST'])
 def api_add_cavalry_layer():
     # Armed capture layer: adopts the first Cavalry session that posts. If a
     # frame is already parked (user clicked ＋ instead of answering the
     # reconnect prompt), bind and show it immediately.
-    global _cavalry_pending
     comp = _composition()
     page = comp.page or {}
     w = float(page.get('width') or 297)
@@ -2446,11 +1818,11 @@ def api_add_cavalry_layer():
         {'bridge': 'cavalry', 'live': True, 'session': None},
     )
     _cavalry_arm(comp, layer)
-    if _cavalry_pending is not None:
-        layer.source['session'] = _cavalry_pending['session']
-        _cavalry_apply(layer, _cavalry_pending['svg'])
-        _cavalry_pending = None
-    _project.save_composition_layers()
+    if SESSION.cavalry_pending is not None:
+        layer.source['session'] = SESSION.cavalry_pending['session']
+        _cavalry_apply(layer, SESSION.cavalry_pending['svg'])
+        SESSION.cavalry_pending = None
+    SESSION.project.save_composition_layers()
     _sync_current_svg_from_composition()
     return jsonify(ok=True, composition=_composition_payload())
 
@@ -2459,55 +1831,54 @@ def api_add_cavalry_layer():
 # operations (layer delete, regenerate-overwrite, generator replace). Kept in
 # memory only — it protects against slips during a session, not history.
 _UNDO_MAX = 10
-_undo_stacks: dict = {}
 
 def _push_undo(label):
     try:
-        stack = _undo_stacks.setdefault(_project.id, [])
+        stack = SESSION.undo_stacks.setdefault(SESSION.project.id, [])
         stack.append({'label': label,
                       'composition': _composition().to_dict(include_svg=True)})
         del stack[:-_UNDO_MAX]
     except Exception:   # snapshots are best-effort; never block the operation
         pass
 
-@app.route('/api/composition/undo', methods=['POST'])
+@routes.route('/api/composition/undo', methods=['POST'])
 def api_composition_undo():
-    stack = _undo_stacks.get(_project.id) or []
+    stack = SESSION.undo_stacks.get(SESSION.project.id) or []
     if not stack:
         return jsonify(error='Nothing to undo'), 400
     snap = stack.pop()
-    _project.composition = Composition.from_dict(snap['composition'])
-    _project.save_composition_layers()
+    SESSION.project.composition = Composition.from_dict(snap['composition'])
+    SESSION.project.save_composition_layers()
     _sync_current_svg_from_composition()
     return jsonify(ok=True, undone=snap['label'], composition=_composition_payload())
 
-@app.route('/api/composition/layers/<layer_id>', methods=['DELETE'])
+@routes.route('/api/composition/layers/<layer_id>', methods=['DELETE'])
 def api_delete_layer(layer_id):
     layer = next((l for l in _composition().layers if l.id == layer_id), None)
     if layer is not None:
         _push_undo(f'delete “{layer.name}”')
     if not _composition().delete_layer(layer_id):
         return jsonify(error='Unknown layer'), 404
-    _project.save_composition_layers()
+    SESSION.project.save_composition_layers()
     _sync_current_svg_from_composition()
     return jsonify(
         ok=True,
         composition=_composition_payload(),
     )
 
-@app.route('/api/composition/layers/<layer_id>/move', methods=['POST'])
+@routes.route('/api/composition/layers/<layer_id>/move', methods=['POST'])
 def api_move_layer(layer_id):
     direction = int((request.json or {}).get('direction', 0))
     if not _composition().move_layer(layer_id, direction):
         return jsonify(error='Cannot move layer'), 400
-    _project.save_composition_layers()
+    SESSION.project.save_composition_layers()
     _sync_current_svg_from_composition()
     return jsonify(
         ok=True,
         composition=_composition_payload(),
     )
 
-@app.route('/api/composition/layers/<layer_id>/raster')
+@routes.route('/api/composition/layers/<layer_id>/raster')
 def api_composition_layer_raster(layer_id):
     layer = _layer_by_id(layer_id)
     if not layer:
@@ -2515,30 +1886,30 @@ def api_composition_layer_raster(layer_id):
     if layer.kind == 'raster' and layer.image_path:
         # Raster layers own their image: serve it raw (uncropped); the layer
         # transform positions it in the viewport.
-        path = _project.dir / layer.image_path
+        path = SESSION.project.dir / layer.image_path
         if not path.exists():
             return jsonify(error='Layer image missing'), 404
         return send_file(path)
     region_id = layer.region_id or (layer.source or {}).get('region_id')
-    image = _project.open_region_image(region_id) if region_id else _project.open_image()
+    image = SESSION.project.open_region_image(region_id) if region_id else SESSION.project.open_image()
     if image is None:
         return jsonify(error='No region image available'), 404
     # Match what pathfinding analysed (area.prepare_image), so the displayed
     # raster lines up with the generated paths instead of being stretched to a
     # different aspect ratio. ponytail: reuses prepare_image, no separate path.
-    image = _project.area.prepare_image(image)
+    image = SESSION.project.area.prepare_image(image)
     buf = io.BytesIO()
     image.convert('RGBA').save(buf, format='PNG')
     buf.seek(0)
     return send_file(buf, mimetype='image/png')
 
-def _layer_drawing_area(layer):
+def _layer_drawing_area(layer, project=None):
     """A synthetic DrawingArea matching a raster layer's own content size, so a
     PFM generates in layer-local mm: strokes then move/scale/rotate with the
     image via the layer transform, and the source is never cropped. Dividing
     the pen width by the layer scale keeps stroke density correct on the page
     after the transform is applied."""
-    base = _project.area
+    base = (project if project is not None else SESSION.project).area
     w = max(1.0, float(layer.width or 1.0))
     h = max(1.0, float(layer.height or 1.0))
     s = max(0.01, float(layer.scale or 1.0))
@@ -2555,13 +1926,22 @@ def _layer_drawing_area(layer):
     )
 
 
-def _generate_pathfinding_for_layer(layer, data, wide=None):
+def _generate_pathfinding_for_layer(layer, data, wide=None, project=None):
+    """Run a PFM for one composition layer.
+
+    ``project`` is captured once by the caller and used throughout instead of
+    re-reading the ``SESSION.project`` global. This function can run for minutes, and
+    it previously re-read the global a dozen times: a project switch part way
+    through meant it finished against a layer from the old project while
+    reading settings from, and saving into, the new one.
+    """
+    project = project if project is not None else SESSION.project
     is_raster_layer = layer.kind == 'raster' and bool(layer.image_path)
     if not is_raster_layer and (
-            _project.image_path is None or not _project.image_path.exists()):
+            project.image_path is None or not project.image_path.exists()):
         return None, ('No image loaded', 400)
     style = _normalize_pathfinding_style(layer.pathfinding_style)
-    pfm_id = data.get('pfm_id') or style.get('pfm_id') or _project.pfm_id
+    pfm_id = data.get('pfm_id') or style.get('pfm_id') or project.pfm_id
     if pfm_id not in REGISTRY:
         return None, ('Unknown PFM', 400)
     # When the request carries a region_id key (the UI always does), honour it
@@ -2575,11 +1955,11 @@ def _generate_pathfinding_for_layer(layer, data, wide=None):
         region_id = layer.region_id or (layer.source or {}).get('region_id')
     if is_raster_layer:
         region_id = None  # regions are masks on the project source image
-    region = _project.get_region(region_id) if region_id else None
+    region = project.get_region(region_id) if region_id else None
     if region_id and region is None:
         return None, (f'Unknown region {region_id!r}', 404)
-    _area_from(data.get('area'))
-    _drawing_set_from(data.get('drawing_set'))
+    _area_from(data.get('area'), project=project)
+    _drawing_set_from(data.get('drawing_set'), project=project)
     pfm = get_pfm(pfm_id)
     raw_params = data.get('params') or style.get('params') or {}
     params = validate(pfm.params, raw_params)
@@ -2595,11 +1975,11 @@ def _generate_pathfinding_for_layer(layer, data, wide=None):
                  params=_params_summary(params), backend=accel.backend_name())
     # No region -> the effect runs on the whole layer image.
     if is_raster_layer:
-        img = _project.open_layer_image(layer)
-        gen_area = _layer_drawing_area(layer)
+        img = project.open_layer_image(layer)
+        gen_area = _layer_drawing_area(layer, project)
     else:
-        img = _project.open_region_image(region_id) if region else _project.open_image()
-        gen_area = _project.area
+        img = project.open_region_image(region_id) if region else project.open_image()
+        gen_area = project.area
     if img is None:
         return None, ('No image available', 404)
     draft = bool(data.get('draft'))
@@ -2614,8 +1994,8 @@ def _generate_pathfinding_for_layer(layer, data, wide=None):
         'error': '',
     }
     on_progress = wide.wrap_progress() if wide is not None else None
-    drawing = pfm.run(img, gen_area, _project.drawing_set, params, seed=seed,
-                      on_progress=on_progress, paint_loader=_project.open_field_mask,
+    drawing = pfm.run(img, gen_area, project.drawing_set, params, seed=seed,
+                      on_progress=on_progress, paint_loader=project.open_field_mask,
                       draft=draft)
     if wide is not None:
         try:  # logging is best-effort — never let metric extraction break generation
@@ -2637,7 +2017,7 @@ def _generate_pathfinding_for_layer(layer, data, wide=None):
             **layer.source,
             'pfm_id': pfm_id,
             'params': params,
-            'drawing_set': _project.drawing_set.to_dict(),
+            'drawing_set': project.drawing_set.to_dict(),
         }
     else:
         layer.width, layer.height = parse_svg_size_mm(svg)
@@ -2647,15 +2027,15 @@ def _generate_pathfinding_for_layer(layer, data, wide=None):
         layer.source = {
             'pfm_id': pfm_id,
             'params': params,
-            'area': _project.area.to_dict(),
-            'drawing_set': _project.drawing_set.to_dict(),
+            'area': project.area.to_dict(),
+            'drawing_set': project.drawing_set.to_dict(),
             'region_id': region.id if region else None,
             'region_name': region.name if region else None,
         }
     # With a region, occlude only its bounding box; otherwise the layer occludes
     # everything beneath its full footprint.
     layer.occlusion_mask = (
-        _region_occlusion_mask(region, layer) if region
+        _region_occlusion_mask(region, layer, project=project) if region
         else {'type': 'rect', 'x': 0.0, 'y': 0.0,
               'width': round(layer.width, 4), 'height': round(layer.height, 4)}
     )
@@ -2676,67 +2056,98 @@ def _generate_pathfinding_for_layer(layer, data, wide=None):
     }
     return drawing, None
 
-@app.route('/api/composition/layers/<layer_id>/pathfinding/generate', methods=['POST'])
+@routes.route('/api/composition/layers/<layer_id>/pathfinding/generate', methods=['POST'])
 def api_composition_layer_pathfinding_generate(layer_id):
-    global _drawing
     data = request.json or {}
-    layer = _layer_by_id(layer_id)
-    if not layer:
-        return jsonify(error='Unknown layer'), 404
     w = WideEvent('worker.pathfinding', g.request_id)
     w.set(layer_id=layer_id)
-    try:
-        drawing, error = _generate_pathfinding_for_layer(layer, data, wide=w)
-    except Exception as exc:
-        # Never surface a blank error — some exceptions stringify to "".
-        message = str(exc) or f'{type(exc).__name__} during path finding'
-        style = _normalize_pathfinding_style(layer.pathfinding_style)
-        style['status'] = 'error'
-        style['error'] = message
-        layer.pathfinding_style = style
-        _project.save_composition_layers()
-        w.emit('error', level=logging.ERROR, error=message)
-        return jsonify(error=message, composition=_composition_payload()), 500
-    if error:
-        message, status = error
-        style = _normalize_pathfinding_style(layer.pathfinding_style)
-        style['status'] = 'error'
-        style['error'] = message
-        layer.pathfinding_style = style
-        # Keep the last good SVG in place: a missing custom PFM prevents
-        # regeneration, but it must not destroy artwork already cached in the
-        # project. Persist only the error state so the UI can explain why Apply
-        # failed while continuing to preview/export the existing layer.
-        _project.save_composition_layers()
-        w.emit('error', level=logging.WARNING, error=message)
-        return jsonify(error=message, composition=_composition_payload()), status
-    _drawing = drawing
-    _project.save_composition_layers()
-    _sync_current_svg_from_composition()
-    # Per-run stats (shape totals + per-pen counts) used to drive the Pens
-    # panel usage % and the status bar, mirroring the legacy /api/process SSE
-    # "done" payload that composition-first regeneration no longer emits.
-    # Best-effort: never fail the request over stats (some PFM doubles used in
-    # tests return minimal drawings without layer metadata).
-    stats = None
-    try:
-        per_pen = [{'name': l.pen.name, 'colour': l.pen.colour, 'count': l.count()}
-                   for l in drawing.layers if l.count()]
+    # Registering the operation makes this run visible to
+    # _project_transition_blocked, which previously only saw background threads
+    # and so happily switched projects out from under a multi-minute generate.
+    with track_operation() as project:
+        # Resolve the layer only after capturing and registering the project.
+        # Looking it up first left a small but real window where the layer came
+        # from the old project and track_operation captured the new one.
+        layer = next(
+            (item for item in project.composition.layers if item.id == layer_id),
+            None,
+        )
+        if layer is None:
+            return jsonify(error='Unknown layer'), 404
         try:
-            length_mm = round(svg_io.estimate_path_length_mm(drawing))
-        except Exception:
-            length_mm = 0
-        stats = {'total': drawing.total(), 'length_mm': length_mm,
-                 'backend': accel.backend_name(), 'per_pen': per_pen}
-    except Exception:
-        pass
-    w.emit('success')
-    payload = {'ok': True, 'composition': _composition_payload()}
-    if stats is not None:
-        payload['stats'] = stats
-    return jsonify(**payload)
+            drawing, error = _generate_pathfinding_for_layer(
+                layer, data, wide=w, project=project)
+        except Exception as exc:
+            # Never surface a blank error — some exceptions stringify to "".
+            message = str(exc) or f'{type(exc).__name__} during path finding'
+            style = _normalize_pathfinding_style(layer.pathfinding_style)
+            style['status'] = 'error'
+            style['error'] = message
+            layer.pathfinding_style = style
+            _save_layers_if_current(project)
+            w.emit('error', level=logging.ERROR, error=message)
+            return jsonify(
+                error=message,
+                composition=_composition_payload(project),
+            ), 500
+        if error:
+            message, status = error
+            style = _normalize_pathfinding_style(layer.pathfinding_style)
+            style['status'] = 'error'
+            style['error'] = message
+            layer.pathfinding_style = style
+            # Keep the last good SVG in place: a missing custom PFM prevents
+            # regeneration, but it must not destroy artwork already cached in the
+            # project. Persist only the error state so the UI can explain why Apply
+            # failed while continuing to preview/export the existing layer.
+            _save_layers_if_current(project)
+            w.emit('error', level=logging.WARNING, error=message)
+            return jsonify(
+                error=message,
+                composition=_composition_payload(project),
+            ), status
+        if operation_project_changed(project):
+            # The guard should have refused the switch, but if one slipped
+            # through, discard rather than write this layer into another
+            # project's directory.
+            w.emit('error', level=logging.WARNING, error='project changed mid-generate')
+            return jsonify(error='Project changed while generating; result discarded',
+                           composition=_composition_payload(project)), 409
+        SESSION.drawing = drawing
+        project.save_composition_layers()
+        _sync_current_svg_from_composition()
 
-@app.route('/api/settings', methods=['GET', 'POST'])
+        # Per-run stats (shape totals + per-pen counts) used to drive the Pens
+        # panel usage % and the status bar. Keep response construction inside
+        # the operation too, so it cannot accidentally return the next
+        # project's composition after releasing the transition guard.
+        stats = None
+        try:
+            per_pen = [
+                {'name': item.pen.name, 'colour': item.pen.colour,
+                 'count': item.count()}
+                for item in drawing.layers
+                if item.count()
+            ]
+            try:
+                length_mm = round(svg_io.estimate_path_length_mm(drawing))
+            except Exception:
+                length_mm = 0
+            stats = {
+                'total': drawing.total(),
+                'length_mm': length_mm,
+                'backend': accel.backend_name(),
+                'per_pen': per_pen,
+            }
+        except Exception:
+            pass
+        w.emit('success')
+        payload = {'ok': True, 'composition': _composition_payload(project)}
+        if stats is not None:
+            payload['stats'] = stats
+        return jsonify(**payload)
+
+@routes.route('/api/settings', methods=['GET', 'POST'])
 def settings_route():
     global cfg
     if request.method == 'POST':
@@ -2754,12 +2165,22 @@ def settings_route():
                     cfg[k] = v
         save_cfg(cfg)
         return jsonify(ok=True, cfg=cfg)
-    return jsonify(cfg)
+    # port_presets drives the Setup tab's shortcut buttons. Served from here so
+    # the addresses live in one configurable place instead of being duplicated
+    # as string literals in the Svelte panel.
+    return jsonify({**cfg, 'port_presets': PORT_PRESETS})
 
-@app.route('/api/manual', methods=['POST'])
+@routes.route('/api/manual', methods=['POST'])
 def manual():
     data = request.json or {}
     cmd  = data.get('cmd')
+    # Every manual command starts with '$X' (alarm unlock) and 'home' sends
+    # '$H'. Landing either mid-plot would clear the plot's alarm state or drag
+    # the head across the drawing, so refuse rather than queue: an operator
+    # pressing Pen Up wants an answer now, not in twenty minutes.
+    if not _serial_lock.acquire(blocking=False):
+        return jsonify(error='Plotter busy — a plot is running.'), 409
+    ser = None
     try:
         ser = open_serial(cfg['port'], timeout=5)
         time.sleep(2)
@@ -2809,16 +2230,24 @@ def manual():
             time.sleep(0.5)
             send(f"G00 Z{cfg['pen_pos_up']} F{cfg['pen_rate_raise']}")
 
-        ser.close()
         return jsonify(ok=True, **result)
     except Exception as exc:
         return jsonify(error=str(exc)), 500
+    finally:
+        # The old code closed on the success path only, leaking the FD (and now
+        # the lock) whenever a command raised.
+        if ser is not None:
+            try:
+                ser.close()
+            except Exception:
+                pass
+        _serial_lock.release()
 
 
 # ponytail: test-only — exposes captured fake-serial G-code so e2e can assert
 # emitted commands (K7). Only registered when the fake serial is active.
 if os.environ.get('PLOTTER_FAKE_SERIAL'):
-    @app.route('/api/_test/serial-log', methods=['GET', 'DELETE'])
+    @routes.route('/api/_test/serial-log', methods=['GET', 'DELETE'])
     def _test_serial_log():
         if request.method == 'DELETE':
             _FAKE_SERIAL_WRITES.clear()
@@ -2827,16 +2256,26 @@ if os.environ.get('PLOTTER_FAKE_SERIAL'):
 
 # ── PlotterForge: image → PFM → drawing ──────────────────────────────────────────────
 
-def _area_from(data):
+def _area_from(data, project=None):
     """Update the project's drawing area from a request dict, persist, return it."""
+    project = project if project is not None else SESSION.project
     if data:
-        _project.area = DrawingArea.from_dict({**_project.area.to_dict(), **data})
-    return _project.area
+        project.area = DrawingArea.from_dict({**project.area.to_dict(), **data})
+    # The composition page is derived from the area — see
+    # Project.sync_page_from_area. Unconditional because it is a pure function
+    # of the area and therefore idempotent, and because a project loaded before
+    # the two were linked should converge on any write path, not just this one.
+    project.sync_page_from_area()
+    # Page size feeds compose_visible_svg's document size and page clip, so any
+    # cached composed SVG is now stale.
+    _sync_current_svg_from_composition()
+    return project.area
 
-def _drawing_set_from(data):
+def _drawing_set_from(data, project=None):
+    project = project if project is not None else SESSION.project
     if data:
-        _project.drawing_set = DrawingSet.from_dict(data)
-    return _project.drawing_set
+        project.drawing_set = DrawingSet.from_dict(data)
+    return project.drawing_set
 
 def _normalize_image_orientation(data: bytes):
     """Bake a photo's EXIF orientation into the pixels.
@@ -2865,7 +2304,7 @@ def _normalize_image_orientation(data: bytes):
     return buf.getvalue(), im.size[0], im.size[1]
 
 
-@app.route('/api/image', methods=['POST'])
+@routes.route('/api/image', methods=['POST'])
 def api_image():
     f = request.files.get('file')
     if not f:
@@ -2877,10 +2316,10 @@ def api_image():
         return jsonify(error=f'Not a readable image: {exc}'), 400
     # The source image still backs regions (SAM), field masks and the legacy
     # /api/process path; the raster layer is what the user sees and transforms.
-    _project.set_image(data, f.filename)
+    SESSION.project.set_image(data, f.filename)
     # Fit (never crop) the image into the drawing area and centre it there;
     # the user is free to move / resize / rotate it afterwards.
-    ix, iy, iw, ih = _project.area.inner_rect_mm()
+    ix, iy, iw, ih = SESSION.project.area.inner_rect_mm()
     fit = min(iw / w, ih / h)
     w_mm, h_mm = w * fit, h * fit
     name = Path(f.filename).stem or 'Image'
@@ -2890,26 +2329,26 @@ def api_image():
     )
     layer.x = ix + (iw - w_mm) / 2
     layer.y = iy + (ih - h_mm) / 2
-    _project.set_layer_image(layer, data, f.filename)
-    _project.save_composition_layers()
+    SESSION.project.set_layer_image(layer, data, f.filename)
+    SESSION.project.save_composition_layers()
     _sync_current_svg_from_composition()
     image_url = f'/api/source-image?v={int(time.time() * 1000)}'
     return jsonify(ok=True, width=w, height=h, name=f.filename,
                    image_url=image_url, layer_id=layer.id,
                    composition=_composition_payload())
 
-@app.route('/api/source-image')
+@routes.route('/api/source-image')
 def api_source_image():
-    ip = _project.image_path
+    ip = SESSION.project.image_path
     if not ip or not ip.exists():
         return jsonify(error='No image loaded'), 404
     return send_file(ip)
 
-@app.route('/api/segmentation/status')
+@routes.route('/api/segmentation/status')
 def api_segmentation_status():
     return jsonify(_get_segmentation_adapter().status())
 
-@app.route('/api/segmentation/model', methods=['POST'])
+@routes.route('/api/segmentation/model', methods=['POST'])
 def api_segmentation_model():
     adapter = _get_segmentation_adapter()
     try:
@@ -2920,10 +2359,10 @@ def api_segmentation_model():
     save_cfg(cfg)
     return jsonify(adapter.status())
 
-@app.route('/api/segmentation/predict', methods=['POST'])
+@routes.route('/api/segmentation/predict', methods=['POST'])
 def api_segmentation_predict():
     data = request.json or {}
-    image = _project.open_image()
+    image = SESSION.project.open_image()
     if image is None:
         return jsonify(error='No image loaded'), 400
     positive = _clean_points(data.get('positive_points'))
@@ -2948,11 +2387,11 @@ def api_segmentation_predict():
         negative_points=negative,
     )
 
-@app.route('/api/regions')
+@routes.route('/api/regions')
 def api_regions():
     return jsonify(_regions_payload())
 
-@app.route('/api/regions', methods=['POST'])
+@routes.route('/api/regions', methods=['POST'])
 def api_regions_create():
     data = request.json or {}
     try:
@@ -2963,7 +2402,7 @@ def api_regions_create():
         from PIL import ImageOps
 
         mask = ImageOps.invert(mask)
-    region = _project.add_region(
+    region = SESSION.project.add_region(
         name=str(data.get('name') or 'Region'),
         mask=mask,
         positive_points=_clean_points(data.get('positive_points')),
@@ -2972,7 +2411,7 @@ def api_regions_create():
     )
     return jsonify(ok=True, region=region.to_dict(), **_regions_payload())
 
-@app.route('/api/regions/<region_id>', methods=['PATCH'])
+@routes.route('/api/regions/<region_id>', methods=['PATCH'])
 def api_regions_update(region_id):
     data = request.json or {}
     changes = {}
@@ -2989,76 +2428,75 @@ def api_regions_update(region_id):
         changes['negative_points'] = _clean_points(data.get('negative_points'))
     if 'bbox_px' in data:
         changes['bbox_px'] = data.get('bbox_px')
-    region = _project.update_region(region_id, **changes)
+    region = SESSION.project.update_region(region_id, **changes)
     if region is None:
         return jsonify(error='Unknown region'), 404
     return jsonify(ok=True, region=region.to_dict(), **_regions_payload())
 
-@app.route('/api/regions/<region_id>', methods=['DELETE'])
+@routes.route('/api/regions/<region_id>', methods=['DELETE'])
 def api_regions_delete(region_id):
-    if not _project.delete_region(region_id):
+    if not SESSION.project.delete_region(region_id):
         return jsonify(error='Unknown region'), 404
     return jsonify(ok=True, **_regions_payload())
 
-@app.route('/api/regions/<region_id>/mask')
+@routes.route('/api/regions/<region_id>/mask')
 def api_regions_mask(region_id):
-    region = _project.get_region(region_id)
+    region = SESSION.project.get_region(region_id)
     if region is None:
         return jsonify(error='Unknown region'), 404
-    path = _project.dir / region.mask_path
+    path = SESSION.project.dir / region.mask_path
     if not path.exists():
         return jsonify(error='Region mask missing'), 404
     return send_file(path, mimetype='image/png')
 
 # ── painted field masks (grayscale rasters driving spatial parameter fields) ─
 
-@app.route('/api/fields')
+@routes.route('/api/fields')
 def api_field_masks():
     return jsonify(field_masks=[{'id': m['id'], 'name': m['name']}
-                                for m in _project.field_masks])
+                                for m in SESSION.project.field_masks])
 
-@app.route('/api/fields', methods=['POST'])
+@routes.route('/api/fields', methods=['POST'])
 def api_field_masks_create():
     data = request.json or {}
     try:
         image = _image_from_data_url(data.get('image'))
     except Exception as exc:
         return jsonify(error=f'Invalid image: {exc}'), 400
-    mask = _project.add_field_mask(str(data.get('name') or 'Field mask'), image)
+    mask = SESSION.project.add_field_mask(str(data.get('name') or 'Field mask'), image)
     return jsonify(ok=True, field_mask={'id': mask['id'], 'name': mask['name']})
 
-@app.route('/api/fields/<fid>.png')
+@routes.route('/api/fields/<fid>.png')
 def api_field_mask_png(fid):
-    mask = _project.get_field_mask(fid)
+    mask = SESSION.project.get_field_mask(fid)
     if mask is None:
         return jsonify(error='Unknown field mask'), 404
-    path = _project.dir / mask['path']
+    path = SESSION.project.dir / mask['path']
     if not path.exists():
         return jsonify(error='Field mask file missing'), 404
     return send_file(path, mimetype='image/png')
 
-@app.route('/api/fields/<fid>', methods=['PATCH'])
+@routes.route('/api/fields/<fid>', methods=['PATCH'])
 def api_field_mask_rename(fid):
-    mask = _project.get_field_mask(fid)
+    mask = SESSION.project.get_field_mask(fid)
     if mask is None:
         return jsonify(error='Unknown field mask'), 404
     name = str((request.json or {}).get('name') or '').strip()
     if name:
         mask['name'] = name
-        _project.save()
+        SESSION.project.save()
     return jsonify(ok=True, field_mask={'id': mask['id'], 'name': mask['name']})
 
-@app.route('/api/fields/<fid>', methods=['DELETE'])
+@routes.route('/api/fields/<fid>', methods=['DELETE'])
 def api_field_mask_delete(fid):
-    if not _project.delete_field_mask(fid):
+    if not SESSION.project.delete_field_mask(fid):
         return jsonify(error='Unknown field mask'), 404
     return jsonify(ok=True)
 
 # Resolved-field preview for the binding editor: grayscale PNG of the param's
 # field over the layer's working raster. Cached per (layer, param, binding).
-_field_preview_cache: dict = {}
 
-@app.route('/api/composition/layers/<layer_id>/field-preview')
+@routes.route('/api/composition/layers/<layer_id>/field-preview')
 def api_layer_field_preview(layer_id):
     layer = next((l for l in _composition().layers if l.id == layer_id), None)
     if layer is None:
@@ -3066,7 +2504,7 @@ def api_layer_field_preview(layer_id):
     param_name = request.args.get('param') or ''
     style = layer.pathfinding_style or {}
     binding_raw = ((style.get('params') or {}).get('field_bindings') or {}).get(param_name)
-    pfm_id = style.get('pfm_id') or _project.pfm_id
+    pfm_id = style.get('pfm_id') or SESSION.project.pfm_id
     if pfm_id not in REGISTRY or not binding_raw:
         return jsonify(error='No binding for this parameter'), 404
     pfm = get_pfm(pfm_id)
@@ -3075,18 +2513,18 @@ def api_layer_field_preview(layer_id):
     if binding is None:
         return jsonify(error='No binding for this parameter'), 404
     key = (layer_id, param_name, json.dumps(binding, sort_keys=True),
-           _project.image_name)
-    png = _field_preview_cache.get(key)
+           SESSION.project.image_name)
+    png = SESSION.field_preview_cache.get(key)
     if png is None:
         import numpy as np
         region_id = layer.region_id or (layer.source or {}).get('region_id')
-        img = (_project.open_region_image(region_id) if _project.get_region(region_id)
-               else _project.open_image())
+        img = (SESSION.project.open_region_image(region_id) if SESSION.project.get_region(region_id)
+               else SESSION.project.open_image())
         if img is None:
             return jsonify(error='No image available'), 404
-        work = _project.area.prepare_image(img)
+        work = SESSION.project.area.prepare_image(img)
         seed = int((style.get('params') or {}).get('seed', 0) or 0)
-        ctx = fields.FieldContext(work, seed, _project.open_field_mask)
+        ctx = fields.FieldContext(work, seed, SESSION.project.open_field_mask)
         if binding['kind'] == 'orientation':
             raster = fields.resolve_orientation(binding, ctx)
             norm = (raster % np.pi) / np.pi
@@ -3100,9 +2538,9 @@ def api_layer_field_preview(layer_id):
         buf = io.BytesIO()
         preview.save(buf, format='PNG')
         png = buf.getvalue()
-        _field_preview_cache.clear()      # tiny cache: only the latest preview
-        _field_preview_cache[key] = png
-    return app.response_class(png, mimetype='image/png')
+        SESSION.field_preview_cache.clear()      # tiny cache: only the latest preview
+        SESSION.field_preview_cache[key] = png
+    return current_app.response_class(png, mimetype='image/png')
 
 
 def _import_session_dir(root, session_id):
@@ -3157,7 +2595,7 @@ def _store_session_state(session_dir, index):
     return None
 
 
-@app.route('/api/tessellations/sessions', methods=['POST'])
+@routes.route('/api/tessellations/sessions', methods=['POST'])
 def api_tessellation_session_create():
     manifest = request.get_json(silent=True)
     if not isinstance(manifest, dict):
@@ -3166,7 +2604,7 @@ def api_tessellation_session_create():
                                                      manifest))
 
 
-@app.route('/api/tessellations/sessions/<session_id>/states/<int:index>',
+@routes.route('/api/tessellations/sessions/<session_id>/states/<int:index>',
            methods=['POST'])
 def api_tessellation_session_state(session_id, index):
     if index < 0 or index >= 32:
@@ -3180,7 +2618,7 @@ def api_tessellation_session_state(session_id, index):
     return jsonify(ok=True, index=index)
 
 
-@app.route('/api/tessellations/sessions/<session_id>/finalize', methods=['POST'])
+@routes.route('/api/tessellations/sessions/<session_id>/finalize', methods=['POST'])
 def api_tessellation_session_finalize(session_id):
     session_dir = _tessellation_session_dir(session_id)
     if session_dir is None:
@@ -3206,14 +2644,14 @@ def api_tessellation_session_finalize(session_id):
     )
 
 
-@app.route('/api/tessellations')
+@routes.route('/api/tessellations')
 def api_tessellations_list():
     return jsonify(patterns=_tessellation_library.list())
 
 
 # ── Custom dither shapes (direct upload + Cavalry bake) ─────────────────────────
 
-@app.route('/api/shapes', methods=['POST'])
+@routes.route('/api/shapes', methods=['POST'])
 def api_shape_upload():
     f = request.files.get('file')
     if not f:
@@ -3239,7 +2677,7 @@ def api_shape_upload():
     )
 
 
-@app.route('/api/shapes')
+@routes.route('/api/shapes')
 def api_shapes_list():
     return jsonify(shapes=_shape_library.list())
 
@@ -3257,7 +2695,7 @@ def _shape_session_state_count(session_dir):
         return None
 
 
-@app.route('/api/shapes/sessions', methods=['POST'])
+@routes.route('/api/shapes/sessions', methods=['POST'])
 def api_shape_session_create():
     manifest = request.get_json(silent=True)
     if not isinstance(manifest, dict):
@@ -3270,7 +2708,7 @@ def api_shape_session_create():
     return jsonify(session_id=_create_import_session(_shape_session_root, manifest))
 
 
-@app.route('/api/shapes/sessions/<session_id>/states/<int:index>', methods=['POST'])
+@routes.route('/api/shapes/sessions/<session_id>/states/<int:index>', methods=['POST'])
 def api_shape_session_state(session_id, index):
     session_dir = _import_session_dir(_shape_session_root, session_id)
     if session_dir is None:
@@ -3284,7 +2722,7 @@ def api_shape_session_state(session_id, index):
     return jsonify(ok=True, index=index)
 
 
-@app.route('/api/shapes/sessions/<session_id>/finalize', methods=['POST'])
+@routes.route('/api/shapes/sessions/<session_id>/finalize', methods=['POST'])
 def api_shape_session_finalize(session_id):
     session_dir = _import_session_dir(_shape_session_root, session_id)
     if session_dir is None:
@@ -3314,7 +2752,7 @@ def api_shape_session_finalize(session_id):
     )
 
 
-@app.route('/static/pfm-previews/<pattern_id>.png')
+@routes.route('/static/pfm-previews/<pattern_id>.png')
 def custom_tessellation_preview(pattern_id):
     if re.fullmatch(r'tessellation_custom_[a-z0-9_]+', pattern_id or ''):
         preview_path = _tessellation_library.root / pattern_id / 'preview.png'
@@ -3323,16 +2761,16 @@ def custom_tessellation_preview(pattern_id):
     else:
         # Builtin PFM previews are plain static files; this route shadows the
         # whole /static/pfm-previews/ prefix, so serve them explicitly.
-        return app.send_static_file(f'pfm-previews/{pattern_id}.png')
+        return current_app.send_static_file(f'pfm-previews/{pattern_id}.png')
     if not preview_path.is_file():
         return jsonify(error='Unknown preview'), 404
     return send_file(preview_path, mimetype='image/png')
 
-@app.route('/api/pfm/list')
+@routes.route('/api/pfm/list')
 def api_pfm_list():
     return jsonify(pfms=list_pfms(), backend=accel.backend_name())
 
-@app.route('/api/pfm/<pfm_id>/schema')
+@routes.route('/api/pfm/<pfm_id>/schema')
 def api_pfm_schema(pfm_id):
     if pfm_id not in REGISTRY:
         return jsonify(error='Unknown PFM'), 404
@@ -3340,112 +2778,16 @@ def api_pfm_schema(pfm_id):
     return jsonify(id=p.id, name=p.name, family=p.family, style=p.style,
                    params=schema_json(p.params))
 
-def _process_worker(pfm_id, params, seed, region_id=None, request_id=None):
-    global _drawing, _current_svg
-    w = WideEvent('worker.pfm', request_id)
-    w.set(pfm_id=pfm_id, region_id=region_id or '-', seed=seed,
-          params=_params_summary(params), backend=accel.backend_name())
-    try:
-        emit('proc', state='running', pfm=pfm_id)
-        img = _project.open_region_image(region_id) if region_id else _project.open_image()
-        if img is None:
-            emit('proc', state='error', msg='No image loaded')
-            w.emit('error', level=logging.ERROR, error='No image loaded')
-            return
-        pfm = get_pfm(pfm_id)
-        region = _project.get_region(region_id) if region_id else None
-
-        on_progress = w.wrap_progress(
-            lambda stage, frac: emit('proc', state='progress', stage=stage, frac=frac))
-
-        drawing = pfm.run(img, _project.area, _project.drawing_set,
-                          params, seed=seed, on_progress=on_progress,
-                          paint_loader=_project.open_field_mask)
-        svg = svg_io.to_svg(drawing)
-        _drawing = drawing
-        _project.pfm_id = pfm_id
-        _project.params = validate(pfm.params, params)
-        fb = fields.normalize_bindings((params or {}).get('field_bindings'), pfm.params)
-        if fb:
-            _project.params['field_bindings'] = fb
-        layer = _set_workflow_layer(
-            svg,
-            pfm.name,
-            'pathfinding',
-            {
-                'pfm_id': pfm_id,
-                'params': _project.params,
-                'area': _project.area.to_dict(),
-                'drawing_set': _project.drawing_set.to_dict(),
-                'region_id': region.id if region else None,
-                'region_name': region.name if region else None,
-            },
-        )
-        layer.region_id = region.id if region else None
-        layer.display_mode = 'pathfinding'
-        layer.pathfinding_style = {
-            'enabled': True,
-            'pfm_id': pfm_id,
-            'params': _project.params,
-            'status': 'clean',
-            'error': '',
-            'cache': {
-                'generated_at': time.time(),
-                'svg_path': layer.svg_path,
-                'region_id': region.id if region else None,
-            },
-        }
-        layer.occlusion_mask = _region_occlusion_mask(region, layer) if region else None
-        _project.save_composition_layers()
-        _project.save()
-        per_pen = [{'name': l.pen.name, 'colour': l.pen.colour, 'count': l.count()}
-                   for l in drawing.layers if l.count()]
-        total = drawing.total()
-        length_mm = round(svg_io.estimate_path_length_mm(drawing))
-        emit('proc', state='done',
-             svg=_current_svg.decode('utf-8', 'replace') if _current_svg else svg,
-             composition=_composition_payload(),
-             total=total,
-             length_mm=length_mm,
-             backend=accel.backend_name(),
-             per_pen=per_pen)
-        w.emit('success', shapes=total, length_mm=length_mm)
-    except Exception as exc:
-        emit('proc', state='error', msg=str(exc))
-        w.emit('error', level=logging.ERROR, error=str(exc))
-
-@app.route('/api/process', methods=['POST'])
-def api_process():
-    global _process_thread
-    with _operation_lock:
-        data = request.json or {}
-        pfm_id = data.get('pfm_id') or _project.pfm_id
-        if pfm_id not in REGISTRY:
-            return jsonify(error='Unknown PFM'), 400
-        if _project.image_path is None or not _project.image_path.exists():
-            return jsonify(error='No image loaded'), 400
-        region_id = data.get('region_id') or None
-        if region_id and _project.get_region(region_id) is None:
-            return jsonify(error='Unknown region'), 404
-        if _process_thread and _process_thread.is_alive():
-            return jsonify(error='Already processing'), 409
-        _area_from(data.get('area'))
-        _drawing_set_from(data.get('drawing_set'))
-        params = data.get('params') or {}
-        seed = int(data.get('seed', params.get('seed', 0)) or 0)
-        _clear_last_proc_events()
-        _process_thread = threading.Thread(
-            target=_process_worker,
-            args=(pfm_id, params, seed, region_id, g.request_id),
-            daemon=True,
-        )
-        _process_thread.start()
-        return jsonify(ok=True)
+# Removed: _process_worker and POST /api/process — the legacy whole-image
+# pipeline. It ran a PFM and then wrote the result into a single 'workflow'
+# composition layer, duplicating ~40 lines of param validation, field-binding
+# re-attachment, layer bookkeeping and cache stamping from
+# _generate_pathfinding_for_layer, on a different concurrency model (thread +
+# SSE vs synchronous). Per-layer generation is now the only way in.
 
 # ── Generate step (rule-based drawing, no input image) ──────────────────────────
 
 def _generate_worker(gid, params, seed, request_id=None):
-    global _drawing, _current_svg
     ev = WideEvent('worker.generate', request_id)
     ev.set(gid=gid, seed=seed, params=_params_summary(params), backend='generator')
     try:
@@ -3461,7 +2803,7 @@ def _generate_worker(gid, params, seed, request_id=None):
         emit('proc', state='progress', stage='transforming', frac=0.6)
         w_mm, h_mm = w_cm * 10.0, h_cm * 10.0
         to_mm = lambda L: [[(x * 10.0, y * 10.0) for x, y in ln] for ln in L]  # cm -> mm
-        pens = _project.drawing_set.active()
+        pens = SESSION.project.drawing_set.active()
 
         if line_pens is None:
             with ev.time('transforming'):
@@ -3490,7 +2832,7 @@ def _generate_worker(gid, params, seed, request_id=None):
             drawn = [ln for b in buckets for ln in b]
             per_pen = [{'name': pn.name, 'colour': pn.colour, 'count': len(b)}
                        for pn, b in pen_lines if b]
-        _drawing = None                       # generators output flat polylines, not a Drawing
+        SESSION.drawing = None                       # generators output flat polylines, not a Drawing
         _set_workflow_layer(
             svg,
             gen['name'],
@@ -3499,7 +2841,7 @@ def _generate_worker(gid, params, seed, request_id=None):
         )
         length_mm = round(svg_io.lines_length_mm(drawn))
         emit('proc', state='done',
-             svg=_current_svg.decode('utf-8', 'replace') if _current_svg else svg,
+             svg=SESSION.current_svg.decode('utf-8', 'replace') if SESSION.current_svg else svg,
              composition=_composition_payload(),
              total=len(drawn),
              length_mm=length_mm,
@@ -3510,11 +2852,11 @@ def _generate_worker(gid, params, seed, request_id=None):
         emit('proc', state='error', msg=str(exc))
         ev.emit('error', level=logging.ERROR, error=str(exc))
 
-@app.route('/api/generate/list')
+@routes.route('/api/generate/list')
 def api_generate_list():
     return jsonify(generators=list_generators())
 
-@app.route('/api/generate/<gid>/schema')
+@routes.route('/api/generate/<gid>/schema')
 def api_generate_schema(gid):
     if gid not in GENERATORS:
         return jsonify(error='Unknown generator'), 404
@@ -3525,10 +2867,10 @@ def api_generate_schema(gid):
             payload[key] = g[key]
     return jsonify(payload)
 
-@app.route('/api/generate', methods=['POST'])
+@routes.route('/api/generate', methods=['POST'])
 def api_generate():
     global _process_thread
-    with _operation_lock:
+    with SESSION.lock:
         data = request.json or {}
         gid = data.get('generator_id')
         if gid not in GENERATORS:
@@ -3543,26 +2885,26 @@ def api_generate():
         _process_thread.start()
         return jsonify(ok=True)
 
-@app.route('/api/area', methods=['GET', 'POST'])
+@routes.route('/api/area', methods=['GET', 'POST'])
 def api_area():
     if request.method == 'POST':
         _area_from(request.json or {})
-        _project.save()
-    return jsonify(area=_project.area.to_dict(), presets=AREA_PRESETS)
+        SESSION.project.save()
+    return jsonify(area=SESSION.project.area.to_dict(), presets=AREA_PRESETS)
 
-@app.route('/api/pens', methods=['GET', 'POST'])
+@routes.route('/api/pens', methods=['GET', 'POST'])
 def api_pens():
     if request.method == 'POST':
         _drawing_set_from(request.json or {})
-        _project.save()
-    return jsonify(drawing_set=_project.drawing_set.to_dict(),
+        SESSION.project.save()
+    return jsonify(drawing_set=SESSION.project.drawing_set.to_dict(),
                    libraries=list(PEN_LIBRARIES.keys()))
 
-@app.route('/api/pens/library/<name>')
+@routes.route('/api/pens/library/<name>')
 def api_pen_library(name):
     return jsonify(pens=[p.to_dict() for p in library_pens(name)])
 
-@app.route('/api/versions', methods=['GET', 'POST'])
+@routes.route('/api/versions', methods=['GET', 'POST'])
 def api_versions():
     if request.method == 'POST':
         data = request.json or {}
@@ -3577,27 +2919,27 @@ def api_versions():
             if not polylines:
                 return jsonify(error='Nothing to save — process a drawing first'), 400
             thumbnail = render_polyline_thumbnail(polylines)
-            v = _project.add_version(
+            v = SESSION.project.add_version(
                 None,
                 name=data.get('name', ''),
                 notes=data.get('notes', ''),
                 thumbnail=thumbnail,
             )
-        elif _drawing is not None:
-            v = _project.add_version(_drawing, name=data.get('name', ''),
+        elif SESSION.drawing is not None:
+            v = SESSION.project.add_version(SESSION.drawing, name=data.get('name', ''),
                                      notes=data.get('notes', ''))
         else:
             return jsonify(error='Nothing to save — process a drawing first'), 400
         return jsonify(ok=True, version=v.to_dict())
-    return jsonify(versions=[v.to_dict() for v in _project.versions])
+    return jsonify(versions=[v.to_dict() for v in SESSION.project.versions])
 
-@app.route('/api/versions/<vid>', methods=['DELETE', 'PATCH'])
+@routes.route('/api/versions/<vid>', methods=['DELETE', 'PATCH'])
 def api_version(vid):
-    v = _project.get_version(vid)
+    v = SESSION.project.get_version(vid)
     if not v:
         return jsonify(error='Unknown version'), 404
     if request.method == 'DELETE':
-        _project.delete_version(vid)
+        SESSION.project.delete_version(vid)
         return jsonify(ok=True)
     data = request.json or {}
     if 'rating' in data:
@@ -3606,50 +2948,49 @@ def api_version(vid):
         v.name = str(data['name'])
     if 'notes' in data:
         v.notes = str(data['notes'])
-    _project.save()
+    SESSION.project.save()
     return jsonify(ok=True, version=v.to_dict())
 
-@app.route('/api/versions/<vid>/load', methods=['POST'])
+@routes.route('/api/versions/<vid>/load', methods=['POST'])
 def api_version_load(vid):
-    global _drawing
-    version = _project.get_version(vid)
+    version = SESSION.project.get_version(vid)
     if not version:
         return jsonify(error='Unknown version'), 404
     try:
-        if not _project.load_version(vid):
+        if not SESSION.project.load_version(vid):
             return jsonify(error='Unknown version'), 404
     except VersionSnapshotError as exc:
         return jsonify(error=str(exc)), 409
-    p = get_pfm(_project.pfm_id)
-    payload = dict(ok=True, pfm_id=_project.pfm_id,
-                   params=_project.params, schema=schema_json(p.params),
-                   area=_project.area.to_dict(),
-                   drawing_set=_project.drawing_set.to_dict())
+    p = get_pfm(SESSION.project.pfm_id)
+    payload = dict(ok=True, pfm_id=SESSION.project.pfm_id,
+                   params=SESSION.project.params, schema=schema_json(p.params),
+                   area=SESSION.project.area.to_dict(),
+                   drawing_set=SESSION.project.drawing_set.to_dict())
     if version.composition_snapshot:
-        _drawing = None
+        SESSION.drawing = None
         _recompose_current_svg()
         payload['composition'] = _composition_payload()
     return jsonify(payload)
 
-@app.route('/api/versions/<vid>/move', methods=['POST'])
+@routes.route('/api/versions/<vid>/move', methods=['POST'])
 def api_version_move(vid):
     direction = int((request.json or {}).get('direction', 0))
-    _project.reorder_version(vid, direction)
-    return jsonify(ok=True, versions=[v.to_dict() for v in _project.versions])
+    SESSION.project.reorder_version(vid, direction)
+    return jsonify(ok=True, versions=[v.to_dict() for v in SESSION.project.versions])
 
-@app.route('/api/versions/clear', methods=['POST'])
+@routes.route('/api/versions/clear', methods=['POST'])
 def api_versions_clear():
-    _project.clear_versions()
+    SESSION.project.clear_versions()
     return jsonify(ok=True)
 
-@app.route('/api/version-thumb/<vid>')
+@routes.route('/api/version-thumb/<vid>')
 def api_version_thumb(vid):
-    v = _project.get_version(vid)
+    v = SESSION.project.get_version(vid)
     if not v:
         return jsonify(error='Unknown version'), 404
-    return send_file(_project.dir / v.thumbnail)
+    return send_file(SESSION.project.dir / v.thumbnail)
 
-@app.route('/api/export')
+@routes.route('/api/export')
 def api_export():
     if _composition_has_visible_layers():
         # Composing/clipping a complex multi-layer page can take minutes, so
@@ -3676,32 +3017,44 @@ def api_export():
             if '__stopped__' in str(exc):
                 return jsonify(error='Export canceled', canceled=True), 409
             raise
-    if _drawing is None:
+    if SESSION.drawing is None:
         # generator output (or uploaded SVG): export the current SVG as-is
         _ensure_current_svg()
-        if _current_svg is not None:
-            return send_file(io.BytesIO(_current_svg), mimetype='image/svg+xml',
+        if SESSION.current_svg is not None:
+            return send_file(io.BytesIO(SESSION.current_svg), mimetype='image/svg+xml',
                              as_attachment=True, download_name='plot.svg')
         return jsonify(error='Nothing to export'), 400
     if request.args.get('split') == '1':
         buf = io.BytesIO()
         with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
-            for i, (name, svg) in enumerate(svg_io.to_svg_layers(_drawing)):
+            for i, (name, svg) in enumerate(svg_io.to_svg_layers(SESSION.drawing)):
                 safe = re.sub(r'[^A-Za-z0-9_-]+', '_', name)
                 z.writestr(f'{i:02d}_{safe}.svg', svg)
         buf.seek(0)
         return send_file(buf, mimetype='application/zip', as_attachment=True,
                          download_name='plot_layers.zip')
-    svg = svg_io.to_svg(_drawing)
+    svg = svg_io.to_svg(SESSION.drawing)
     return send_file(io.BytesIO(svg.encode()), mimetype='image/svg+xml',
                      as_attachment=True, download_name='plot.svg')
 
 
-@app.route('/api/export/cancel', methods=['POST'])
+@routes.route('/api/export/cancel', methods=['POST'])
 def api_export_cancel():
     # Signals an in-flight composition export to abort at its next layer boundary.
     _export_stop_event.set()
     return jsonify(ok=True)
+
+
+# Backwards-compatible import surface for tests and ``python -m web.server``.
+# New WSGI integrations should import ``web.app:create_app`` directly.
+blueprints = (routes, project_routes)
+app_components = AppComponents(
+    blueprints=blueprints,
+    before_request=_wide_event_start,
+    after_request=_wide_event_finish,
+    teardown_request=_wide_event_teardown,
+)
+app = create_app(components=app_components)
 
 
 if __name__ == '__main__':

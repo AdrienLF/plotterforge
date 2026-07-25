@@ -15,14 +15,14 @@ export interface SnapResult extends PlacementMm {
 
 export type AlignMode = "left" | "center_h" | "right" | "top" | "center_v" | "bottom";
 
+// A snap *guide*, not a page size: the viewport draws A4 reference lines inside
+// a larger sheet so you can place work on a standard sub-area. Unrelated to the
+// drawing area's page, which now comes from the backend.
 export const A4_PORTRAIT: SizeMm = { w: 210, h: 297 };
-export const A3_PORTRAIT: SizeMm = { w: 297, h: 420 };
 
-export const PAPER_PRESETS = [
-  { id: "a5", label: "A5", w: 148, h: 210 },
-  { id: "a4", label: "A4", w: 210, h: 297 },
-  { id: "a3", label: "A3", w: 297, h: 420 },
-] as const;
+// Removed: A3_PORTRAIT (declared, never used) and PAPER_PRESETS (drove the
+// Plotter panel's paper picker, which edited a page size nothing read). Page
+// presets live in engine/canvas.py AREA_PRESETS and reach the UI via /api/area.
 
 function uniq(values: number[]) {
   return [...new Set(values.map((v) => Number(v.toFixed(3))))];

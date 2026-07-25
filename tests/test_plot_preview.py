@@ -40,24 +40,24 @@ TWO_PEN_SVG = (
 
 class PlotPreviewTest(unittest.TestCase):
     def setUp(self):
-        self.old_svg = server._current_svg
-        self.old_placement = server._placement
-        self.old_composition = server._project.composition
-        self.old_ds = server._project.drawing_set
+        self.old_svg = server.SESSION.current_svg
+        self.old_placement = server.SESSION.placement
+        self.old_composition = server.SESSION.project.composition
+        self.old_ds = server.SESSION.project.drawing_set
         self.old_stop_state = server._stop_event.is_set()
         server._stop_event.clear()
-        server._current_svg = SIMPLE_SVG
-        server._placement = {"x": 0.0, "y": 0.0}
-        server._project.composition = Composition()
+        server.SESSION.current_svg = SIMPLE_SVG
+        server.SESSION.placement = {"x": 0.0, "y": 0.0}
+        server.SESSION.project.composition = Composition()
         # No enabled pens → single-pen (synthetic) path for SIMPLE_SVG.
-        server._project.drawing_set = DrawingSet(pens=[])
+        server.SESSION.project.drawing_set = DrawingSet(pens=[])
         self.client = server.app.test_client()
 
     def tearDown(self):
-        server._current_svg = self.old_svg
-        server._placement = self.old_placement
-        server._project.composition = self.old_composition
-        server._project.drawing_set = self.old_ds
+        server.SESSION.current_svg = self.old_svg
+        server.SESSION.placement = self.old_placement
+        server.SESSION.project.composition = self.old_composition
+        server.SESSION.project.drawing_set = self.old_ds
         (server._stop_event.set if self.old_stop_state else server._stop_event.clear)()
 
     def test_returns_ordered_paths_with_negated_y(self):
@@ -73,7 +73,7 @@ class PlotPreviewTest(unittest.TestCase):
         self.assertEqual(pen["paths"], [[0.0, 0.0, 10.0, 0.0, 10.0, -10.0]])
 
     def test_requires_a_loaded_svg(self):
-        server._current_svg = None
+        server.SESSION.current_svg = None
 
         response = self.client.get("/api/plot/preview-paths")
 
@@ -89,8 +89,8 @@ class PlotPreviewTest(unittest.TestCase):
         self.assertEqual(len(response.get_json()["pens"]), 1)
 
     def test_single_pen_uses_whole_svg_keeping_unlabelled_paths(self):
-        server._current_svg = ONE_PEN_SVG
-        server._project.drawing_set = DrawingSet(pens=[Pen(name="Black", colour="#000000")])
+        server.SESSION.current_svg = ONE_PEN_SVG
+        server.SESSION.project.drawing_set = DrawingSet(pens=[Pen(name="Black", colour="#000000")])
 
         response = self.client.get("/api/plot/preview-paths")
 
@@ -104,7 +104,7 @@ class PlotPreviewTest(unittest.TestCase):
     def test_single_pen_fallback_reports_matched_pen(self):
         # SIMPLE_SVG is unlabelled; one enabled pen → matched, whole-SVG plot,
         # but the entry reports the real pen name/colour (not synthetic 'Pen').
-        server._project.drawing_set = DrawingSet(pens=[Pen(name="Red", colour="#c0392b")])
+        server.SESSION.project.drawing_set = DrawingSet(pens=[Pen(name="Red", colour="#c0392b")])
 
         response = self.client.get("/api/plot/preview-paths")
 
@@ -115,14 +115,14 @@ class PlotPreviewTest(unittest.TestCase):
         self.assertEqual(pens[0]["colour"], "#c0392b")
 
     def test_unlabelled_two_colour_splits_by_nearest_pen(self):
-        server._current_svg = (
+        server.SESSION.current_svg = (
             '<svg xmlns="http://www.w3.org/2000/svg" width="100mm" height="100mm" '
             'viewBox="0 0 100 100">'
             '<path d="M0,0 L10,0" stroke="#0a0a0a"/>'   # near Black
             '<path d="M0,5 L10,5" stroke="#c81e12"/>'   # near Red
             '</svg>'
         ).encode()
-        server._project.drawing_set = DrawingSet(pens=[
+        server.SESSION.project.drawing_set = DrawingSet(pens=[
             Pen(name="Black", colour="#000000"),
             Pen(name="Red", colour="#c0392b"),
         ])
@@ -136,8 +136,8 @@ class PlotPreviewTest(unittest.TestCase):
         self.assertEqual(len(pens[1]["paths"]), 1)
 
     def test_multipen_splits_in_pen_order(self):
-        server._current_svg = TWO_PEN_SVG
-        server._project.drawing_set = DrawingSet(pens=[
+        server.SESSION.current_svg = TWO_PEN_SVG
+        server.SESSION.project.drawing_set = DrawingSet(pens=[
             Pen(name="Black", colour="#000000"),
             Pen(name="Blue", colour="#0000ff"),
         ])

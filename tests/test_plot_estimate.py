@@ -11,15 +11,15 @@ SIMPLE_SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10
 
 class PlotEstimateTest(unittest.TestCase):
     def setUp(self):
-        self.old_svg = server._current_svg
-        self.old_placement = server._placement
+        self.old_svg = server.SESSION.current_svg
+        self.old_placement = server.SESSION.placement
         self.old_cfg = server.cfg.copy()
-        self.old_composition = server._project.composition
+        self.old_composition = server.SESSION.project.composition
         self.old_stop_state = server._stop_event.is_set()
         server._stop_event.clear()
-        server._current_svg = SIMPLE_SVG
-        server._placement = {"x": 0.0, "y": 0.0}
-        server._project.composition = Composition()
+        server.SESSION.current_svg = SIMPLE_SVG
+        server.SESSION.placement = {"x": 0.0, "y": 0.0}
+        server.SESSION.project.composition = Composition()
         server.cfg.update(
             {
                 "speed_pendown": 600,
@@ -39,9 +39,9 @@ class PlotEstimateTest(unittest.TestCase):
         self.client = server.app.test_client()
 
     def tearDown(self):
-        server._current_svg = self.old_svg
-        server._placement = self.old_placement
-        server._project.composition = self.old_composition
+        server.SESSION.current_svg = self.old_svg
+        server.SESSION.placement = self.old_placement
+        server.SESSION.project.composition = self.old_composition
         server.cfg.clear()
         server.cfg.update(self.old_cfg)
         if self.old_stop_state:
@@ -67,7 +67,7 @@ class PlotEstimateTest(unittest.TestCase):
         self.assertAlmostEqual(payload["estimated_seconds"], 11.81, places=2)
 
     def test_estimate_requires_a_loaded_svg(self):
-        server._current_svg = None
+        server.SESSION.current_svg = None
 
         response = self.client.get("/api/plot/estimate")
 

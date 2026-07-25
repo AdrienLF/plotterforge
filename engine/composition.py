@@ -279,7 +279,10 @@ class Composition:
 
     def to_dict(self, include_svg: bool = False) -> dict:
         return {
-            "page": self.page,
+            # Copied, not aliased: the returned dict is handed to json.dumps and
+            # to version snapshots, and a later mutation of self.page must not
+            # reach back into a payload someone is still holding.
+            "page": dict(self.page),
             "selected_layer_id": self.selected_layer_id,
             "layers": [layer.to_dict(include_svg=include_svg) for layer in self.layers],
         }

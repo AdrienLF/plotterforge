@@ -7,8 +7,12 @@ under ``~/.plotterforge/projects/<id>/``.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
+import os
 import shutil
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -26,6 +30,34 @@ from .versioning import Version, render_thumbnail
 WORKSPACE = Path.home() / ".plotterforge"
 _LEGACY_WORKSPACE = Path.home() / ".plotter_studio"
 PROJECTS_DIR = WORKSPACE / "projects"
+
+# Stamped into every project.json so a future format change can migrate rather
+# than guess. Projects written before this existed have no key and read as 0.
+#   1 — page size unified: Composition.page is derived from DrawingArea, not an
+#       independent (and never-written) A3 constant.
+#   2 — layer SVGs use content-addressed paths so the manifest and its assets
+#       can be committed without invalidating the previous project snapshot.
+SCHEMA_VERSION = 2
+
+_LOG = logging.getLogger(__name__)
+
+
+def _atomic_write_text(target: Path, text: str) -> None:
+    """Write UTF-8 text through a unique sibling and atomically replace target."""
+    tmp = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        tmp.replace(target)
+    finally:
+        # On a Python exception we can clean up. A process crash may leave this
+        # harmless orphan behind; the next successful layer save removes it.
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
 
 
 def _migrate_legacy_workspace() -> None:
@@ -59,6 +91,10 @@ class Project:
         self.pfm_id = "voronoi_stippling"
         self.params: dict[str, Any] = {}
         self.versions: list[Version] = []
+        # Flask serves requests concurrently. This protects the on-disk commit
+        # sequence (including nested save() from save_composition_layers()) from
+        # two requests reusing the same temporary manifest or interleaving GC.
+        self._save_lock = threading.RLock()
 
     # ── paths ────────────────────────────────────────────────────────────────
     @property
@@ -85,6 +121,7 @@ class Project:
 
     def to_dict(self) -> dict:
         return {
+            "schema_version": SCHEMA_VERSION,
             "id": self.id,
             "name": self.name,
             "image_name": self.image_name,
@@ -100,8 +137,43 @@ class Project:
         }
 
     def save(self) -> None:
-        self.ensure_dirs()
-        (self.dir / "project.json").write_text(json.dumps(self.to_dict(), indent=2))
+        """Persist the manifest atomically.
+
+        This used to be a bare ``write_text``, so a crash (or a full disk) part
+        way through left a truncated ``project.json`` and lost the whole project
+        — layers, versions, regions and all. Writing to a sibling temp file and
+        renaming means a reader ever sees either the old manifest or the new one.
+        ``Path.replace`` is atomic within a filesystem, and the temp file is a
+        sibling so it always is one.
+        """
+        with self._save_lock:
+            self.ensure_dirs()
+            target = self.dir / "project.json"
+            _atomic_write_text(target, json.dumps(self.to_dict(), indent=2))
+
+    # ── page size ────────────────────────────────────────────────────────────
+    def sync_page_from_area(self) -> None:
+        """Derive ``composition.page`` from the drawing area.
+
+        ``DrawingArea`` is the single source of truth for page size: it is what
+        the user edits in the Drawing Area panel, and what drives generation
+        sizing via ``working_resolution``. ``Composition.page`` is a derived
+        cache that the composition renderer, the exporter and the viewport read.
+
+        Before this existed, nothing in the codebase ever wrote
+        ``Composition.page`` — it stayed at its A3 default from birth. So
+        choosing A4 resampled the drawing for A4 while the visible page and the
+        exported SVG stayed A3. Keeping it derived is what makes the two agree.
+
+        ``page_size_mm`` already applies the unit factor and the portrait/
+        landscape swap, so the stored page is always plain millimetres.
+        """
+        w, h = self.area.page_size_mm()
+        self.composition.page = {
+            "width": round(float(w), 4),
+            "height": round(float(h), 4),
+            "units": "mm",
+        }
 
     @classmethod
     def load(cls, pid: str) -> "Project":
@@ -126,27 +198,65 @@ class Project:
             p.pfm_id = d.get("pfm_id", "voronoi_stippling")
             p.params = d.get("params", {})
             p.versions = [Version.from_dict(v) for v in d.get("versions", [])]
+        # Migration (schema_version 0 -> 1). Older manifests carry a page that
+        # was never written and is therefore still A3, even when the drawing
+        # area says otherwise. The drawing area wins: it is what the panel has
+        # been showing the user all along.
+        p.sync_page_from_area()
         return p
 
     def save_composition_layers(self) -> None:
-        self.ensure_dirs()
-        active_ids = {layer.id for layer in self.composition.layers}
-        for layer in self.composition.layers:
-            if not layer.svg_path:
-                layer.svg_path = f"layers/{layer.id}.svg"
-            (self.dir / layer.svg_path).write_text(layer.svg)
-        # Remove files (SVG bodies and raster-layer images) of deleted layers.
-        # A duplicated raster layer shares its original's image file, so keep
-        # any file still referenced by a live layer's image_path.
-        referenced = {
-            Path(layer.image_path).name
-            for layer in self.composition.layers
-            if getattr(layer, "image_path", "")
-        }
-        for path in self.layers_dir.glob("*.*"):
-            if path.stem not in active_ids and path.name not in referenced:
-                path.unlink()
-        self.save()
+        """Atomically commit the manifest and the layer SVGs it references.
+
+        Layer bodies are content-addressed. A changed layer is written under a
+        new name while the currently committed manifest and all of its files
+        remain untouched. Only after every new asset exists do we atomically
+        replace ``project.json``; obsolete files are garbage-collected last.
+
+        The previous implementation deleted old files before saving the new
+        manifest. A crash in that window left the old manifest pointing at
+        missing layers, which the loader then rendered as empty artwork.
+        """
+        with self._save_lock:
+            self.ensure_dirs()
+            previous_paths = {
+                layer.id: layer.svg_path for layer in self.composition.layers
+            }
+            try:
+                for layer in self.composition.layers:
+                    digest = hashlib.sha256(layer.svg.encode("utf-8")).hexdigest()
+                    layer.svg_path = f"layers/{layer.id}-{digest}.svg"
+                    target = self.dir / layer.svg_path
+                    if not target.exists():
+                        _atomic_write_text(target, layer.svg)
+
+                # Commit point. Before this succeeds, the previous manifest and
+                # every asset it references are still present.
+                self.save()
+            except BaseException:
+                # Keep the in-memory model aligned with the still-committed
+                # manifest. Any staged content-addressed files are harmless and
+                # will be collected after a later successful save.
+                for layer in self.composition.layers:
+                    if layer.id in previous_paths:
+                        layer.svg_path = previous_paths[layer.id]
+                raise
+
+            # Post-commit GC: a failure here wastes disk space but cannot damage
+            # the newly committed project. Raster-layer images may be shared by
+            # duplicated layers, so preserve exact referenced filenames.
+            referenced = {
+                Path(rel).name
+                for layer in self.composition.layers
+                for rel in (layer.svg_path, getattr(layer, "image_path", ""))
+                if rel
+            }
+            for path in self.layers_dir.iterdir():
+                if path.is_file() and path.name not in referenced:
+                    try:
+                        path.unlink()
+                    except OSError as exc:
+                        _LOG.warning("could not remove obsolete layer asset %s: %s", path, exc)
 
     # ── regions ─────────────────────────────────────────────────────────────
     def get_region(self, region_id: str | None) -> Region | None:
@@ -385,8 +495,13 @@ class Project:
         self.drawing_set = DrawingSet.from_dict(v.drawing_set)
         if restored_composition is not None:
             self.composition = restored_composition
+            # The snapshot carries whatever page it was saved with (A3 for any
+            # version taken before the page was derived). The restored area is
+            # authoritative, so re-derive rather than trust the snapshot.
+            self.sync_page_from_area()
             self.save_composition_layers()
         else:
+            self.sync_page_from_area()
             self.save()
         return True
 

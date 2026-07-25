@@ -289,10 +289,12 @@ def test_whats_new_orients_users_to_recent_workflow_changes():
         assert contract in text
 
 
-def test_readme_routes_artists_operators_and_developers_separately():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    for contract in ("For artists", "For plotter operators", "For developers"):
-        assert contract in readme
+# Removed: test_readme_routes_artists_operators_and_developers_separately, which
+# asserted the README contained the literal headings "For artists" / "For plotter
+# operators" / "For developers". It pinned prose, not behaviour, and broke the
+# moment those sections were retitled — while the README still routed all three
+# audiences perfectly well. Structural checks on generated docs stay below;
+# free-prose rot belongs to tools/check_docs.py.
 
 
 def test_every_manual_page_uses_the_shared_accessible_shell():

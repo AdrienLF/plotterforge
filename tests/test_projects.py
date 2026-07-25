@@ -19,7 +19,7 @@ class ProjectsApiTest(unittest.TestCase):
 
     def setUp(self):
         self._orig_dir = project_mod.PROJECTS_DIR
-        self._orig_project = server._project
+        self._orig_project = server.SESSION.project
         self._orig_process_thread = server._process_thread
         self._orig_plot_thread = server._plot_thread
         self._orig_subscribers = server._subscribers
@@ -27,7 +27,7 @@ class ProjectsApiTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         project_mod.PROJECTS_DIR = Path(self._tmp.name)
         # Start on a fresh project inside the temp workspace.
-        server._project = project_mod.create_project("Start")
+        server.SESSION.project = project_mod.create_project("Start")
         server._process_thread = None
         server._plot_thread = None
         server._subscribers = set()
@@ -36,7 +36,7 @@ class ProjectsApiTest(unittest.TestCase):
 
     def tearDown(self):
         project_mod.PROJECTS_DIR = self._orig_dir
-        server._project = self._orig_project
+        server.SESSION.project = self._orig_project
         server._process_thread = self._orig_process_thread
         server._plot_thread = self._orig_plot_thread
         server._subscribers = self._orig_subscribers
@@ -56,7 +56,7 @@ class ProjectsApiTest(unittest.TestCase):
         # Open Alpha again.
         opened = self.client.post(f"/api/projects/{aid}/open").get_json()
         self.assertEqual(opened["current"]["id"], aid)
-        self.assertEqual(server._project.id, aid)
+        self.assertEqual(server.SESSION.project.id, aid)
 
         # Rename current.
         renamed = self.client.patch(f"/api/projects/{aid}", json={"name": "Alpha2"}).get_json()
@@ -74,38 +74,38 @@ class ProjectsApiTest(unittest.TestCase):
         self.assertEqual(self.client.post("/api/projects/nope/open").status_code, 404)
 
     def test_create_is_blocked_while_processing(self):
-        current_id = server._project.id
+        current_id = server.SESSION.project.id
         project_ids = [project["id"] for project in project_mod.list_projects()]
         server._process_thread = AliveThread()
 
         response = self.client.post("/api/projects", json={"name": "Blocked"})
 
         self.assertEqual(response.status_code, 409)
-        self.assertEqual(server._project.id, current_id)
+        self.assertEqual(server.SESSION.project.id, current_id)
         self.assertEqual(
             [project["id"] for project in project_mod.list_projects()],
             project_ids,
         )
 
     def test_open_is_blocked_while_plotting(self):
-        current_id = server._project.id
+        current_id = server.SESSION.project.id
         target = project_mod.create_project("Target")
         server._plot_thread = AliveThread()
 
         response = self.client.post(f"/api/projects/{target.id}/open")
 
         self.assertEqual(response.status_code, 409)
-        self.assertEqual(server._project.id, current_id)
+        self.assertEqual(server.SESSION.project.id, current_id)
 
     def test_delete_current_is_blocked_while_processing(self):
-        current_id = server._project.id
+        current_id = server.SESSION.project.id
         project_file = project_mod.PROJECTS_DIR / current_id / "project.json"
         server._process_thread = AliveThread()
 
         response = self.client.delete(f"/api/projects/{current_id}")
 
         self.assertEqual(response.status_code, 409)
-        self.assertEqual(server._project.id, current_id)
+        self.assertEqual(server.SESSION.project.id, current_id)
         self.assertTrue(project_file.exists())
 
     def test_worker_start_waits_for_project_transition(self):
@@ -165,9 +165,9 @@ class ProjectsApiTest(unittest.TestCase):
         self.assertEqual(responses["generate"].status_code, 200)
 
     def test_switch_resets_transient_state(self):
-        server._current_svg = b"<svg/>"
+        server.SESSION.current_svg = b"<svg/>"
         self.client.post("/api/projects", json={"name": "Fresh"})
-        self.assertIsNone(server._current_svg)
+        self.assertIsNone(server.SESSION.current_svg)
 
     def test_switch_clears_transient_events(self):
         subscriber = server._subscribe_events()

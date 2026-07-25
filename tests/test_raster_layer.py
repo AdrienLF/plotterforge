@@ -19,12 +19,12 @@ class RasterLayerTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.old_projects_dir = project_mod.PROJECTS_DIR
         project_mod.PROJECTS_DIR = Path(self.tmp.name)
-        self.old_project = server._project
-        server._project = project_mod.create_project("Raster layer test")
+        self.old_project = server.SESSION.project
+        server.SESSION.project = project_mod.create_project("Raster layer test")
         self.client = server.app.test_client()
 
     def tearDown(self):
-        server._project = self.old_project
+        server.SESSION.project = self.old_project
         project_mod.PROJECTS_DIR = self.old_projects_dir
         self.tmp.cleanup()
 
@@ -41,7 +41,7 @@ class RasterLayerTest(unittest.TestCase):
         return response.get_json()["layer_id"]
 
     def _layer(self, layer_id):
-        return next(l for l in server._project.composition.layers
+        return next(l for l in server.SESSION.project.composition.layers
                     if l.id == layer_id)
 
     def test_generate_keeps_raster_identity_and_local_coordinates(self):
@@ -89,7 +89,7 @@ class RasterLayerTest(unittest.TestCase):
             f"/api/composition/layers/{layer_id}/pathfinding/generate",
             json={"pfm_id": "dither_halftone", "params": {"cell_size": 8}},
         )
-        comp = server._project.composition
+        comp = server.SESSION.project.composition
 
         svg = compose_visible_svg(comp)
         self.assertNotIn("page-clip", svg)  # fully on page: no clip emitted
@@ -112,7 +112,7 @@ class RasterLayerTest(unittest.TestCase):
         )
         self.client.patch(f"/api/composition/layers/{layer_id}",
                           json={"rotation": 30.0})
-        svg = compose_visible_svg(server._project.composition)
+        svg = compose_visible_svg(server.SESSION.project.composition)
         match = re.search(r'data-layer-id="' + layer_id + r'"[^>]*transform="([^"]+)"',
                           svg)
         self.assertIsNotNone(match)

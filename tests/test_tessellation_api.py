@@ -97,7 +97,7 @@ def installed_layer(client, complete_session, tmp_path, monkeypatch):
     image_buffer = io.BytesIO()
     Image.new("RGB", (12, 12), "gray").save(image_buffer, format="PNG")
     project.set_image(image_buffer.getvalue(), "source.png")
-    monkeypatch.setattr(server, "_project", project)
+    monkeypatch.setattr(server.SESSION, "project", project)
 
     cached_svg = (
         '<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" '

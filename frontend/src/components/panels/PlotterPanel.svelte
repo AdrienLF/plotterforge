@@ -1,12 +1,14 @@
 <script lang="ts">
   import { api } from "../../lib/api";
   import { plotPlayback } from "../../lib/plotPlayback.svelte";
-  import { PAPER_PRESETS } from "../../lib/placement";
   import { pushLog, studio } from "../../lib/state.svelte";
   import NumStep from "../NumStep.svelte";
 
-  const piBridge = "socket://100.92.241.24:4000";
-  const macPty = "/Users/adrien/.idraw-tty";
+  // Served by /api/settings so the addresses are configured in one place
+  // (PLOTTER_PORT_URL / PLOTTER_LOCAL_PTY) rather than hardcoded here.
+  const portPresets = $derived<{ id: string; label: string; port: string }[]>(
+    studio.settings?.port_presets ?? [],
+  );
   const tabs = [
     ["estimate", "Estimate"],
     ["preview", "Preview"],
@@ -20,13 +22,6 @@
   let busy = $state("");
   let jogStep = $state(10);
   let penReview = $state<import("../../lib/types").PlotPen[] | null>(null);
-
-  const paperPresetId = $derived.by(() => {
-    if (!studio.settings) return "";
-    const w = Number(studio.settings.paper_width);
-    const h = Number(studio.settings.paper_height);
-    return PAPER_PRESETS.find((p) => Math.abs(p.w - w) < 0.5 && Math.abs(p.h - h) < 0.5)?.id ?? "";
-  });
 
   async function run(label: string, fn: () => Promise<void>) {
     busy = label;
@@ -52,21 +47,10 @@
     await save(false);
   }
 
-  async function usePaperPreset(id: string) {
-    const preset = PAPER_PRESETS.find((p) => p.id === id);
-    if (!preset || !studio.settings) return;
-    studio.settings.paper_width = preset.w;
-    studio.settings.paper_height = preset.h;
-    await save();
-  }
-
-  async function swapPaper() {
-    if (!studio.settings) return;
-    const w = studio.settings.paper_width;
-    studio.settings.paper_width = studio.settings.paper_height;
-    studio.settings.paper_height = w;
-    await save();
-  }
+  // Removed: usePaperPreset / swapPaper and the Paper size controls they drove.
+  // They edited a second, independent page size that nothing on the backend read
+  // — so the panel offered a preset picker that changed nothing. Page size is
+  // set once, in the Drawing Area panel.
 
   async function refreshEstimate() {
     await run("estimate", async () => {
@@ -281,23 +265,14 @@
           <input id="plotter-port" bind:value={studio.settings.port} onchange={() => save(false)} />
         </div>
         <div class="quick">
-          <button onclick={() => usePort(macPty)} disabled={busy !== ""}>Mac PTY</button>
-          <button onclick={() => usePort(piBridge)} disabled={busy !== ""}>Pi bridge</button>
+          {#each portPresets as preset (preset.id)}
+            <button onclick={() => usePort(preset.port)} title={preset.port} disabled={busy !== ""}>
+              {preset.label}
+            </button>
+          {/each}
           <button class="primary" onclick={() => save(false)} disabled={busy !== ""}>Save</button>
         </div>
         <div class="grid2">
-          <div class="f wide">
-            <label for="plotter-paper-preset">Paper preset</label>
-            <div class="paper-row">
-              <select id="plotter-paper-preset" value={paperPresetId} onchange={(e) => usePaperPreset((e.target as HTMLSelectElement).value)}>
-                <option value="">Custom</option>
-                {#each PAPER_PRESETS as preset}
-                  <option value={preset.id}>{preset.label}</option>
-                {/each}
-              </select>
-              <button onclick={swapPaper} disabled={busy !== ""}>Swap</button>
-            </div>
-          </div>
           <div class="f">
             <label for="plotter-pen-up">Pen up</label>
             <NumStep id="plotter-pen-up" min={0} step={0.1} bind:value={studio.settings.pen_pos_up} onchange={() => save()} />
@@ -306,14 +281,10 @@
             <label for="plotter-pen-down">Pen down</label>
             <NumStep id="plotter-pen-down" min={0} step={0.1} bind:value={studio.settings.pen_pos_down} onchange={() => save()} />
           </div>
-          <div class="f">
-            <label for="plotter-paper-width">Paper width</label>
-            <NumStep id="plotter-paper-width" min={50} step={1} bind:value={studio.settings.paper_width} onchange={() => save()} />
-          </div>
-          <div class="f">
-            <label for="plotter-paper-height">Paper height</label>
-            <NumStep id="plotter-paper-height" min={50} step={1} bind:value={studio.settings.paper_height} onchange={() => save()} />
-          </div>
+          <p class="hint wide">
+            Page size lives in the Drawing Area panel — it drives the preview,
+            the export and the plot together.
+          </p>
         </div>
       </div>
     {:else if studio.plotterTab === "speed"}
@@ -410,10 +381,9 @@
             title="Weld near-touching path ends into continuous strokes before reordering. 0 = off. Try 0.05–0.15."
           />
         </div>
-        <label class="check" for="plotter-auto-rotate">
-          <input id="plotter-auto-rotate" type="checkbox" bind:checked={studio.settings.auto_rotate} onchange={() => save()} />
-          <span>Auto-rotate SVG</span>
-        </label>
+        <!-- Removed: the "Auto-rotate SVG" checkbox. It persisted
+             settings.auto_rotate, which no code path anywhere read — the
+             control did nothing but save its own state. -->
       </div>
     {/if}
   </div>
@@ -617,10 +587,11 @@
     line-height: 1.3;
     margin: 0;
   }
-  .paper-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) 54px;
-    gap: 5px;
+  .hint {
+    color: var(--text-dim);
+    font-size: 11px;
+    line-height: 1.3;
+    margin: 2px 0 0;
   }
   .manual-layout {
     align-items: end;
@@ -645,14 +616,6 @@
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 11px;
     overflow-wrap: anywhere;
-  }
-  .check {
-    align-items: center;
-    display: flex;
-    gap: 7px;
-  }
-  .check input {
-    width: auto;
   }
   .preview {
     gap: 8px;

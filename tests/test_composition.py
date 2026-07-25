@@ -307,9 +307,9 @@ if __name__ == "__main__":
 
 class CompositionApiTest(unittest.TestCase):
     def setUp(self):
-        self.old_project = server._project
-        self.old_svg = server._current_svg
-        self.old_placement = server._placement
+        self.old_project = server.SESSION.project
+        self.old_svg = server.SESSION.current_svg
+        self.old_placement = server.SESSION.placement
 
         class TempProject:
             def __init__(self):
@@ -325,15 +325,15 @@ class CompositionApiTest(unittest.TestCase):
             def save(self):
                 pass
 
-        server._project = TempProject()
-        server._current_svg = None
-        server._placement = {"x": 0.0, "y": 0.0}
+        server.SESSION.project = TempProject()
+        server.SESSION.current_svg = None
+        server.SESSION.placement = {"x": 0.0, "y": 0.0}
         self.client = server.app.test_client()
 
     def tearDown(self):
-        server._project = self.old_project
-        server._current_svg = self.old_svg
-        server._placement = self.old_placement
+        server.SESSION.project = self.old_project
+        server.SESSION.current_svg = self.old_svg
+        server.SESSION.placement = self.old_placement
 
     def test_upload_svg_creates_composition_layer(self):
         response = self.client.post(
@@ -349,8 +349,8 @@ class CompositionApiTest(unittest.TestCase):
         self.assertNotIn("svg", payload)
 
     def test_layer_visibility_controls_export(self):
-        a = server._project.composition.add_layer(LAYER_A, "A", "svg", {})
-        b = server._project.composition.add_layer(LAYER_B, "B", "svg", {})
+        a = server.SESSION.project.composition.add_layer(LAYER_A, "A", "svg", {})
+        b = server.SESSION.project.composition.add_layer(LAYER_B, "B", "svg", {})
         b.visible = False
 
         response = self.client.get("/api/export")
@@ -361,7 +361,7 @@ class CompositionApiTest(unittest.TestCase):
         self.assertNotIn(b.id, body)
 
     def test_crop_to_content_sets_crop_to_geometry_bounds(self):
-        layer = server._project.composition.add_layer(LAYER_BOX, "Box", "svg", {})
+        layer = server.SESSION.project.composition.add_layer(LAYER_BOX, "Box", "svg", {})
 
         response = self.client.post(f"/api/composition/layers/{layer.id}/crop-to-content")
 
@@ -373,7 +373,7 @@ class CompositionApiTest(unittest.TestCase):
         self.assertAlmostEqual(crop["height"], 25, delta=0.5)
 
     def test_patch_sets_and_clears_mask(self):
-        layer = server._project.composition.add_layer(LAYER_BOX, "Box", "svg", {})
+        layer = server.SESSION.project.composition.add_layer(LAYER_BOX, "Box", "svg", {})
 
         set_resp = self.client.patch(
             f"/api/composition/layers/{layer.id}",
@@ -389,7 +389,7 @@ class CompositionApiTest(unittest.TestCase):
         self.assertIsNone(layer.mask)
 
     def test_split_export_uses_layer_bounds(self):
-        server._project.composition.add_layer(LAYER_A, "A4 Layer", "svg", {})
+        server.SESSION.project.composition.add_layer(LAYER_A, "A4 Layer", "svg", {})
 
         response = self.client.get("/api/export?split=1")
 
@@ -400,8 +400,8 @@ class CompositionApiTest(unittest.TestCase):
         self.assertNotIn('width="297mm"', layer_svg)
 
     def test_export_emits_per_layer_progress_events(self):
-        server._project.composition.add_layer(LAYER_A, "A", "svg", {})
-        server._project.composition.add_layer(LAYER_B, "B", "svg", {})
+        server.SESSION.project.composition.add_layer(LAYER_A, "A", "svg", {})
+        server.SESSION.project.composition.add_layer(LAYER_B, "B", "svg", {})
 
         q = server._subscribe_events()
         try:
@@ -432,7 +432,7 @@ class CompositionApiTest(unittest.TestCase):
             server._export_stop_event.clear()
 
     def test_cancelled_export_returns_409_without_a_partial_file(self):
-        server._project.composition.add_layer(LAYER_A, "A", "svg", {})
+        server.SESSION.project.composition.add_layer(LAYER_A, "A", "svg", {})
 
         def fake_compose(comp, on_progress=None):
             # Simulate a cancel arriving mid-compose.

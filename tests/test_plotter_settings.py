@@ -21,7 +21,10 @@ class PlotterSettingsTest(unittest.TestCase):
 
         cfg = server.load_cfg()
 
-        self.assertEqual(cfg["port"], "socket://100.92.241.24:4000")
+        # Assert the migration, not a specific address: the bridge URL is now
+        # configurable via PLOTTER_PORT_URL rather than baked into the source.
+        self.assertEqual(cfg["port"], server.PI_BRIDGE_PORT)
+        self.assertNotEqual(cfg["port"], server.LEGACY_USB_PORT)
 
     def test_load_cfg_preserves_custom_port(self):
         server.SETTINGS_PATH.write_text(json.dumps({"port": "/Users/adrien/.idraw-tty"}))

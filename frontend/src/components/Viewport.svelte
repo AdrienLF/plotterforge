@@ -32,14 +32,16 @@
   let snapGuideY = $state<number | null>(null);
   let fitted = false;
 
-  const areaPage = $derived.by(() => {
-    const a = studio.area;
-    if (!a) return { w: 297, h: 420, bg: "#202020", canvas: "#fff" };
-    const f = a.units === "cm" ? 10 : a.units === "in" ? 25.4 : a.units === "px" ? 25.4 / 96 : 1;
-    let w = a.width * f, h = a.height * f;
-    if (a.orientation === "landscape" && h > w) [w, h] = [h, w];
-    if (a.orientation === "portrait" && w > h) [w, h] = [h, w];
-    return { w, h, bg: a.background_colour, canvas: a.canvas_colour };
+  // This used to reimplement DrawingArea.page_size_mm() in TypeScript (unit
+  // factor plus the portrait/landscape swap) and then throw the result away —
+  // `page` below took its dimensions from composition.page and kept only the
+  // colours from here. That was the visible half of the split-brain page bug.
+  // composition.page is now derived from the drawing area on the backend
+  // (Project.sync_page_from_area), so it is the one true page and the duplicate
+  // client-side maths is gone.
+  const areaColours = $derived({
+    bg: studio.area?.background_colour ?? "#202020",
+    canvas: studio.area?.canvas_colour ?? "#ffffff",
   });
 
   const page = $derived.by(() => {
@@ -47,7 +49,7 @@
     return {
       w: Number(compPage.width) || 297,
       h: Number(compPage.height) || 420,
-      bg: areaPage.bg,
+      bg: areaColours.bg,
       canvas: "#fff",
     };
   });

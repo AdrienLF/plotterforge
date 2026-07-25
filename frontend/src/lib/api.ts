@@ -656,27 +656,10 @@ export const api = {
     await this.savePens();
   },
 
-  async process() {
-    if (!studio.imageUrl) {
-      pushLog("Load an image first");
-      return;
-    }
-    studio.processing = true;
-    studio.status = "Processing";
-    studio.progress = 0;
-    await this.saveArea();
-    await this.savePens();
-    await jpost("/api/process", {
-      pfm_id: studio.pfmId,
-      params: studio.params,
-      area: studio.area,
-      drawing_set: studio.drawingSet,
-      region_id: studio.selectedRegionId || undefined,
-    }).catch((e) => {
-      studio.processing = false;
-      reportError("Process error", e);
-    });
-  },
+  // Removed: process(), which posted to the legacy /api/process whole-image
+  // endpoint. That pipeline duplicated per-layer generation with a different
+  // concurrency model; generateLayerPathfinding below is now the only way to
+  // run a PFM.
 
   async generateLayerPathfinding(id: string, opts: { draft?: boolean } = {}) {
     const layer = studio.composition.layers.find((item) => item.id === id);
@@ -775,7 +758,14 @@ export const api = {
       studio.progress = 1;
       studio.status = "Ready";
     } else {
-      await this.process();
+      // Versions saved before composition snapshots existed carry only params,
+      // and the whole-image pipeline that could replay them is gone. Restore
+      // the settings and let the user hit Apply rather than silently doing
+      // nothing (or silently regenerating something they didn't ask for).
+      studio.processing = false;
+      studio.progress = 0;
+      studio.status = "Version settings restored — press Apply to regenerate";
+      pushLog("Version predates layer snapshots; settings restored, not regenerated");
     }
   },
 

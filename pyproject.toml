@@ -4,7 +4,6 @@ version = "1.0.0"
 description = "Turn raster images and procedural drawings into layered, plotter-ready SVG — then preview and plot them on a multi-pen plotter"
 requires-python = ">=3.13,<3.14"
 dependencies = [
-    "customtkinter>=5.2.2",
     "numpy>=2.4.6",
     "pillow>=12.2.0",
     "svgwrite>=1.4.3",
@@ -35,6 +34,16 @@ sam2 = [
 dev = [
     "pytest>=8",
 ]
+
+[tool.pytest.ini_options]
+# `python -m pytest` prepends the CWD to sys.path; the `pytest` console script
+# does not. Without this, `uv run pytest` collected 53 errors — every test that
+# does `from engine... import ...` failed with ModuleNotFoundError, while
+# `uv run python -m pytest` passed. Verified it is the sys.path and not the
+# stale-venv-shebang issue: with the correct interpreter and the shebang
+# bypassed, `.venv/bin/python .venv/bin/pytest` still could not import `engine`.
+pythonpath = ["."]
+testpaths = ["tests", "web"]
 
 [tool.uv]
 conflicts = [

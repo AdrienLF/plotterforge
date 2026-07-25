@@ -14,12 +14,12 @@ class ImageApiTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.old_projects_dir = project_mod.PROJECTS_DIR
         project_mod.PROJECTS_DIR = Path(self.tmp.name)
-        self.old_project = server._project
-        server._project = project_mod.create_project("Image API test")
+        self.old_project = server.SESSION.project
+        server.SESSION.project = project_mod.create_project("Image API test")
         self.client = server.app.test_client()
 
     def tearDown(self):
-        server._project = self.old_project
+        server.SESSION.project = self.old_project
         project_mod.PROJECTS_DIR = self.old_projects_dir
         self.tmp.cleanup()
 
@@ -60,7 +60,7 @@ class ImageApiTest(unittest.TestCase):
         self.assertEqual(layer["display_mode"], "raster")
         # Fitted (never cropped) into the drawing area, centred, aspect kept.
         self.assertAlmostEqual(layer["width"] / layer["height"], 3 / 2, places=4)
-        ix, iy, iw, ih = server._project.area.inner_rect_mm()
+        ix, iy, iw, ih = server.SESSION.project.area.inner_rect_mm()
         self.assertAlmostEqual(layer["x"], ix + (iw - layer["width"]) / 2, places=3)
         self.assertAlmostEqual(layer["y"], iy + (ih - layer["height"]) / 2, places=3)
         self.assertLessEqual(layer["width"], iw + 1e-6)

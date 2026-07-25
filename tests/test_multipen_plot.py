@@ -141,16 +141,20 @@ class MultiPenJobTest(unittest.TestCase):
         self.old_path = server.PLOT_JOB_PATH
         self.old_cache = server.PLOT_PATHS_CACHE
         self.old_thread = server._plot_thread
-        self.old_ds = server._project.drawing_set
+        self.old_ds = server.SESSION.project.drawing_set
         self.old_wait = server._wait_pen_change
         self.old_stop = server._stop_event.is_set()
+        # test_fake_serial / test_serial_lock set this at *import* time, so
+        # popping it unconditionally in tearDown would break whichever of them
+        # happens to run after this file. Restore what was actually there.
+        self.old_fake = os.environ.get("PLOTTER_FAKE_SERIAL")
         server.PLOT_JOB_PATH = Path(self.tmp.name) / "plot-job.json"
         server.PLOT_PATHS_CACHE = Path(self.tmp.name) / "plot-paths.pkl"
         server._plot_thread = None
         server._stop_event.clear()
         server._pen_change_event.clear()
         # Two enabled pens → _pen_order() returns Black then Blue.
-        server._project.drawing_set = DrawingSet(pens=[
+        server.SESSION.project.drawing_set = DrawingSet(pens=[
             Pen(name="Black", colour="#000000"),
             Pen(name="Blue", colour="#0000ff"),
         ])
@@ -163,9 +167,12 @@ class MultiPenJobTest(unittest.TestCase):
         server.PLOT_JOB_PATH = self.old_path
         server.PLOT_PATHS_CACHE = self.old_cache
         server._plot_thread = self.old_thread
-        server._project.drawing_set = self.old_ds
+        server.SESSION.project.drawing_set = self.old_ds
         server._wait_pen_change = self.old_wait
-        os.environ.pop("PLOTTER_FAKE_SERIAL", None)
+        if self.old_fake is None:
+            os.environ.pop("PLOTTER_FAKE_SERIAL", None)
+        else:
+            os.environ["PLOTTER_FAKE_SERIAL"] = self.old_fake
         (server._stop_event.set if self.old_stop else server._stop_event.clear)()
         self.tmp.cleanup()
 

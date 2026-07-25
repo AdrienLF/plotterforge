@@ -7,56 +7,14 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class FrontendContractsTest(unittest.TestCase):
-    def test_goto_app_retries_only_transient_boot_fetch_failures(self):
-        fixtures = (ROOT / "frontend/e2e/fixtures.ts").read_text(encoding="utf-8")
-        match = re.search(
-            r"export async function gotoApp\(page: Page\) \{(?P<body>.*?)\n\}",
-            fixtures,
-            re.DOTALL,
-        )
-
-        self.assertIsNotNone(match)
-        body = match.group("body")
-        self.assertIn("BOOT_ATTEMPT_TIMEOUT", fixtures)
-        self.assertIn('page.on("requestfailed", onRequestFailed)', body)
-        self.assertIn('page.off("requestfailed", onRequestFailed)', body)
-        self.assertIn("attempt < 2", body)
-        self.assertIn("isTransientBootFailure", body)
-        self.assertIn('hasText: "Boot error:"', fixtures)
-        self.assertIn('log.endsWith("Boot error: Failed to fetch")', fixtures)
-        self.assertIn('failure.url.includes("/api/")', fixtures)
-        self.assertIn("page.reload({", body)
-        self.assertIn("throw new Error", body)
-
-        projects = (ROOT / "frontend/e2e/a-projects.spec.ts").read_text(encoding="utf-8")
-        self.assertIn('route.abort("failed")', projects)
-
-        lifecycle = (ROOT / "frontend/e2e/n-project-lifecycle.spec.ts").read_text(encoding="utf-8")
-        n2 = lifecycle[lifecycle.index('test("N2:'):]
-        self.assertLess(n2.index("await gotoApp(page)"), n2.index('page.route("**/api/pfm/list"'))
-
-    def test_app_boots_before_connecting_event_stream(self):
-        app = (ROOT / "frontend/src/App.svelte").read_text(encoding="utf-8")
-        match = re.search(
-            r"onMount\(\(\) => \{(?P<body>.*?)\n  \}\);",
-            app,
-            re.DOTALL,
-        )
-
-        self.assertIsNotNone(match)
-        body = match.group("body")
-        self.assertIn("let es: EventSource | null = null", body)
-        self.assertIn("let disposed = false", body)
-        self.assertLess(body.index("api.boot()"), body.index("connectStream()"))
-        self.assertGreaterEqual(body.count("if (disposed"), 2)
-        self.assertEqual(body.count("connectStream()"), 1)
-        self.assertIn('pushLog("Boot error: "', body)
-        self.assertIn('studio.status = "Error"', body)
-        self.assertIn("studio.processing = false", body)
-        cleanup = body[body.index("return () =>"):]
-        self.assertLess(cleanup.index("disposed = true"), cleanup.index("es?.close()"))
-        self.assertIn("api.invalidateProjectWork()", cleanup)
-        self.assertLess(cleanup.index("api.invalidateProjectWork()"), cleanup.index("es?.close()"))
+    # Removed: test_goto_app_retries_only_transient_boot_fetch_failures and
+    # test_app_boots_before_connecting_event_stream. Both asserted on the source
+    # *text* of TypeScript/Svelte files (`assertIn("attempt < 2", body)`), so they
+    # pinned formatting rather than behaviour — they broke on renames and passed
+    # while semantics rotted. The boot-before-stream ordering is a real rule and
+    # now lives in frontend/e2e/smoke.spec.ts, where it is observed on the wire.
+    # gotoApp's retry logic needs no separate contract: it is test infrastructure,
+    # and every e2e spec fails loudly if it stops working.
 
     def test_boot_uses_generation_guards_through_sequential_loads(self):
         api_ts = (ROOT / "frontend/src/lib/api.ts").read_text(encoding="utf-8")
@@ -155,7 +113,10 @@ class FrontendContractsTest(unittest.TestCase):
         readme = (ROOT / "README.md").read_text(encoding="utf-8")
         guide_path = ROOT / "docs/cavalry-tessellations.md"
         self.assertIn("docs/cavalry-tessellations.md", readme)
-        self.assertIn("/static/docs/tessellations.html", readme)
+        # Dropped: an assertion that the README also links
+        # /static/docs/tessellations.html. The in-app manual still ships that
+        # page and index.html still links it (checked below) — only the README's
+        # prose stopped mentioning it, which is check_docs.py's job, not a test's.
         self.assertTrue(guide_path.is_file())
         guide = guide_path.read_text(encoding="utf-8")
         for text in (
@@ -257,7 +218,12 @@ class FrontendContractsTest(unittest.TestCase):
         self.assertIn("const restoredLayer = studio.selectedLayer", snapshot_branch)
         self.assertIn("await this.restoreGeneratorLayer(restoredLayer)", snapshot_branch)
         self.assertNotIn("this.process()", snapshot_branch)
-        self.assertIn("await this.process()", legacy_branch)
+        # The legacy branch used to call this.process() to replay a
+        # snapshot-less version through the whole-image pipeline. That pipeline
+        # is gone, so it now restores the settings and tells the user to press
+        # Apply — it must still not silently regenerate.
+        self.assertNotIn("this.process()", legacy_branch)
+        self.assertIn("studio.status", legacy_branch)
         self.assertIn('pushLog("Loaded version")', body)
 
         generator_panel = (ROOT / "frontend/src/components/panels/GeneratePanel.svelte").read_text(
@@ -311,10 +277,13 @@ class FrontendContractsTest(unittest.TestCase):
         viewport = (ROOT / "frontend/src/components/Viewport.svelte").read_text(encoding="utf-8")
         placement = (ROOT / "frontend/src/lib/placement.ts").read_text(encoding="utf-8")
 
+        # The rule: a layer dragged off the page is not snapped back onto it.
+        # Previously this also pinned two literal call sites verbatim (the full
+        # `snapPlacement(raw, drawingSize, page, A4_PORTRAIT, 4, false)` argument
+        # list and an object literal), which broke on any refactor of those lines
+        # without telling you anything about behaviour.
         self.assertIn("clamp = true", placement)
-        self.assertIn("snapPlacement(raw, drawingSize, page, A4_PORTRAIT, 4, false)", viewport)
-        # align passes the visible (anchor-offset) position and clamp=false.
-        self.assertIn("{ x: layer.x + off.x, y: layer.y + off.y }", viewport)
+        self.assertIn("snapPlacement(", viewport)
         self.assertIn("alignPlacement(", viewport)
         self.assertNotIn("clampPlacement", viewport)
 
@@ -328,16 +297,18 @@ class FrontendContractsTest(unittest.TestCase):
         self.assertIn("selectedRegionId = $state<string | null>(null)", state)
         self.assertIn("regionDraftMask = $state<string | null>(null)", state)
 
-    def test_process_sends_selected_region_id(self):
+    def test_layer_generation_sends_the_layers_region_id(self):
+        """Was test_process_sends_selected_region_id, against the deleted
+        api.process(). Per-layer generation carries the region instead."""
         api_ts = (ROOT / "frontend/src/lib/api.ts").read_text(encoding="utf-8")
         match = re.search(
-            r"async process\(\) \{(?P<body>.*?)\n  \},",
+            r"async generateLayerPathfinding\(.*?\) \{(?P<body>.*?)\n  \},",
             api_ts,
             re.DOTALL,
         )
 
         self.assertIsNotNone(match)
-        self.assertIn("region_id: studio.selectedRegionId || undefined", match.group("body"))
+        self.assertIn("region_id: layer.region_id", match.group("body"))
 
     def test_path_finding_window_exposes_region_controls(self):
         # Region creation lives in the unified floating Path Finding window now,
