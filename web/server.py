@@ -12,6 +12,7 @@ from flask import (
 from web.app import AppComponents, create_app
 from web import obslog
 from web.obslog import WideEvent
+from web.routes.machine import MachineRouteDeps, create_machine_routes
 from web.routes.projects import ProjectRouteDeps, create_project_routes
 from web.session import SESSION
 
@@ -2147,112 +2148,21 @@ def api_composition_layer_pathfinding_generate(layer_id):
             payload['stats'] = stats
         return jsonify(**payload)
 
-@routes.route('/api/settings', methods=['GET', 'POST'])
-def settings_route():
-    global cfg
-    if request.method == 'POST':
-        data = request.json or {}
-        for k, v in data.items():
-            if k in DEFAULTS:
-                ref = DEFAULTS[k]
-                if isinstance(ref, bool):
-                    cfg[k] = bool(v)
-                elif isinstance(ref, int):
-                    cfg[k] = int(float(v))
-                elif isinstance(ref, float):
-                    cfg[k] = float(v)
-                else:
-                    cfg[k] = v
-        save_cfg(cfg)
-        return jsonify(ok=True, cfg=cfg)
-    # port_presets drives the Setup tab's shortcut buttons. Served from here so
-    # the addresses live in one configurable place instead of being duplicated
-    # as string literals in the Svelte panel.
-    return jsonify({**cfg, 'port_presets': PORT_PRESETS})
-
-@routes.route('/api/manual', methods=['POST'])
-def manual():
-    data = request.json or {}
-    cmd  = data.get('cmd')
-    # Every manual command starts with '$X' (alarm unlock) and 'home' sends
-    # '$H'. Landing either mid-plot would clear the plot's alarm state or drag
-    # the head across the drawing, so refuse rather than queue: an operator
-    # pressing Pen Up wants an answer now, not in twenty minutes.
-    if not _serial_lock.acquire(blocking=False):
-        return jsonify(error='Plotter busy — a plot is running.'), 409
-    ser = None
-    try:
-        ser = open_serial(cfg['port'], timeout=5)
-        time.sleep(2)
-        if ser.in_waiting:
-            ser.read(ser.in_waiting)
-
-        def send(c, timeout=10):
-            ser.write((c + '\n').encode())
-            t0 = time.time()
-            while time.time() - t0 < timeout:
-                ln = ser.readline().decode('utf-8', 'replace').strip()
-                if ln.lower() == 'ok':
-                    return ln
-            return ''
-
-        send('$X')
-        result = {}
-
-        if cmd == 'home':
-            ser.write(b'$H\n')
-            t0 = time.time()
-            while time.time() - t0 < 30:
-                ln = ser.readline().decode('utf-8', 'replace').strip()
-                if ln.lower() == 'ok':
-                    break
-        elif cmd == 'pen_up':
-            send('G21'); send('G90')
-            send(f"G00 Z{cfg['pen_pos_up']} F{cfg['pen_rate_raise']}")
-        elif cmd == 'pen_down':
-            send('G21'); send('G90')
-            send(f"G00 Z{cfg['pen_pos_down']} F{cfg['pen_rate_lower']}")
-        elif cmd == 'motors_off':
-            send('$SLP')
-        elif cmd == 'walk':
-            dx = float(data.get('dx', 0))
-            dy = float(data.get('dy', 0))
-            send('G21'); send('G91')
-            send(f'G00 X{dx:.2f} Y{-dy:.2f} F{cfg["speed_penup"]}')
-            send('G90')
-        elif cmd == 'status':
-            ser.write(b'?\n')
-            time.sleep(0.3)
-            result['status'] = ser.read(ser.in_waiting).decode('utf-8', 'replace').strip()
-        elif cmd == 'cycle_pen':
-            send('G21'); send('G90')
-            send(f"G00 Z{cfg['pen_pos_down']} F{cfg['pen_rate_lower']}")
-            time.sleep(0.5)
-            send(f"G00 Z{cfg['pen_pos_up']} F{cfg['pen_rate_raise']}")
-
-        return jsonify(ok=True, **result)
-    except Exception as exc:
-        return jsonify(error=str(exc)), 500
-    finally:
-        # The old code closed on the success path only, leaking the FD (and now
-        # the lock) whenever a command raised.
-        if ser is not None:
-            try:
-                ser.close()
-            except Exception:
-                pass
-        _serial_lock.release()
-
-
-# ponytail: test-only — exposes captured fake-serial G-code so e2e can assert
-# emitted commands (K7). Only registered when the fake serial is active.
-if os.environ.get('PLOTTER_FAKE_SERIAL'):
-    @routes.route('/api/_test/serial-log', methods=['GET', 'DELETE'])
-    def _test_serial_log():
-        if request.method == 'DELETE':
-            _FAKE_SERIAL_WRITES.clear()
-            return jsonify(ok=True)
-        return jsonify(writes=list(_FAKE_SERIAL_WRITES))
+machine_routes = create_machine_routes(
+    MachineRouteDeps(
+        settings=cfg,
+        defaults=DEFAULTS,
+        save_settings=save_cfg,
+        port_presets=PORT_PRESETS,
+        serial_lock=_serial_lock,
+        # Resolve through this module at request time so existing diagnostics
+        # can still replace server.open_serial without reaching into the route
+        # module's internals.
+        open_serial=lambda *args, **kwargs: open_serial(*args, **kwargs),
+        fake_serial_writes=_FAKE_SERIAL_WRITES,
+        expose_test_routes=bool(os.environ.get('PLOTTER_FAKE_SERIAL')),
+    )
+)
 
 # ── PlotterForge: image → PFM → drawing ──────────────────────────────────────────────
 
@@ -3047,7 +2957,7 @@ def api_export_cancel():
 
 # Backwards-compatible import surface for tests and ``python -m web.server``.
 # New WSGI integrations should import ``web.app:create_app`` directly.
-blueprints = (routes, project_routes)
+blueprints = (routes, project_routes, machine_routes)
 app_components = AppComponents(
     blueprints=blueprints,
     before_request=_wide_event_start,

@@ -11,6 +11,7 @@ class PlotterSettingsTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.old_settings_path = server.SETTINGS_PATH
         server.SETTINGS_PATH = Path(self.tmp.name) / "settings.json"
+        self.client = server.app.test_client()
 
     def tearDown(self):
         server.SETTINGS_PATH = self.old_settings_path
@@ -32,6 +33,26 @@ class PlotterSettingsTest(unittest.TestCase):
         cfg = server.load_cfg()
 
         self.assertEqual(cfg["port"], "/Users/adrien/.idraw-tty")
+
+    def test_settings_route_exposes_configured_port_presets(self):
+        response = self.client.get("/api/settings")
+
+        self.assertEqual(response.status_code, 200)
+        presets = response.get_json()["port_presets"]
+        self.assertIn(server.PI_BRIDGE_PORT, {item["port"] for item in presets})
+
+    def test_settings_route_coerces_known_values_and_persists_them(self):
+        response = self.client.post(
+            "/api/settings",
+            json={"speed_pendown": "1234", "unknown_setting": "ignored"},
+        )
+
+        self.assertEqual(response.status_code, 200)
+        payload = response.get_json()["cfg"]
+        self.assertEqual(payload["speed_pendown"], 1234)
+        self.assertNotIn("unknown_setting", payload)
+        saved = json.loads(server.SETTINGS_PATH.read_text())
+        self.assertEqual(saved["speed_pendown"], 1234)
 
 
 if __name__ == "__main__":
