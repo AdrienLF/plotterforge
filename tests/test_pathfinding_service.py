@@ -102,12 +102,14 @@ class ServiceTestCase(unittest.TestCase):
         self.undo_labels = []
         self.applied_area = []
         self.applied_drawing_set = []
+        self.progress = []
         self.deps = pathfinding.PathfindingDeps(
             track_operation=self._track_operation,
             push_undo=self.undo_labels.append,
             apply_area=lambda data, project=None: self.applied_area.append(data),
             apply_drawing_set=(
                 lambda data, project=None: self.applied_drawing_set.append(data)),
+            report_progress=lambda stage, frac: self.progress.append((stage, frac)),
         )
 
     def _generate(self, work, vals, seed, size):
@@ -182,6 +184,35 @@ class SuccessfulRunTest(ServiceTestCase):
 
         self.assertEqual(self.applied_area, [area])
         self.assertEqual(self.applied_drawing_set, [pens])
+
+    def test_progress_is_reported_while_the_run_is_still_blocking(self):
+        """The request stays open for the whole run, so these events are the only
+        thing the browser hears until it returns."""
+        layer = self.add_layer()
+
+        self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID})
+
+        stages = [stage for stage, _ in self.progress]
+        self.assertIn("sampling", stages)
+        self.assertEqual(stages[-1], "done")
+        fractions = [frac for _, frac in self.progress]
+        self.assertEqual(fractions, sorted(fractions), "progress must not go backwards")
+        self.assertEqual(fractions[-1], 1.0)
+
+    def test_progress_reporting_is_optional(self):
+        """A caller that does not want progress must not have to pass a no-op."""
+        self.deps = pathfinding.PathfindingDeps(
+            track_operation=self._track_operation,
+            push_undo=self.undo_labels.append,
+            apply_area=lambda data, project=None: None,
+            apply_drawing_set=lambda data, project=None: None,
+        )
+        layer = self.add_layer()
+
+        result = self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID})
+
+        self.assertIsNotNone(result.drawing)
+        self.assertEqual(self.progress, [])
 
     def test_an_explicit_null_region_means_the_whole_image(self):
         layer = self.add_layer()

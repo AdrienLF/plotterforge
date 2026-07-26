@@ -1026,6 +1026,12 @@ export function connectStream() {
           progress_fraction: m.progress_fraction ?? 0,
         };
         studio.progress = studio.plotProgress.progress_fraction;
+      } else if (m.phase === "pathfinding") {
+        // generateLayerPathfinding blocks on one long request, so these events
+        // are the only sign of life until it returns. It owns the terminal
+        // "Ready"/progress = 1; this only fills the gap in between.
+        studio.progress = m.frac ?? 0;
+        if (m.stage && m.stage !== "done") studio.status = "Generating · " + m.stage;
       } else if (m.total) {
         studio.progress = m.done / m.total;
       }

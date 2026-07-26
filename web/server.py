@@ -913,6 +913,14 @@ _pathfinding_deps = pathfinding.PathfindingDeps(
     push_undo=_push_undo,
     apply_area=_area_from,
     apply_drawing_set=_drawing_set_from,
+    # A generate holds its HTTP request open for as long as it runs, so the
+    # stream is the only channel that can say anything while it does. Reported
+    # on the uncached 'progress' channel alongside plotting and export rather
+    # than on 'proc': 'proc' is replayed to new subscribers, and a mid-run
+    # snapshot replayed after the fact would leave a reloaded page stuck at
+    # "styling, 60%" forever.
+    report_progress=lambda stage, frac: emit(
+        'progress', phase='pathfinding', stage=stage, frac=frac),
 )
 
 composition_routes = create_composition_routes(

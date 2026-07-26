@@ -68,6 +68,30 @@ class EventStreamTest(unittest.TestCase):
         self.assertEqual(evt["state"], "running")
         self.assertEqual(evt["pfm"], "random_stipple")
 
+    def test_pathfinding_progress_reaches_subscribers(self):
+        q = server._subscribe_events()
+
+        server._pathfinding_deps.report_progress("sampling", 0.1)
+
+        evt = q.get_nowait()
+        self.assertEqual(evt["t"], "progress")
+        self.assertEqual(evt["phase"], "pathfinding")
+        self.assertEqual(evt["stage"], "sampling")
+        self.assertEqual(evt["frac"], 0.1)
+
+    def test_pathfinding_progress_is_not_replayed_to_a_later_stream(self):
+        """A mid-run snapshot is only true while the run is happening.
+
+        'proc' and 'state' are cached and replayed on subscribe, which is right
+        for a lifecycle state and wrong for a fraction: a page opened after the
+        generate finished would show it stuck part-way.
+        """
+        server._pathfinding_deps.report_progress("styling", 0.6)
+
+        q = server._subscribe_events()
+
+        self.assertTrue(q.empty())
+
     def test_unsubscribe_stops_delivery(self):
         q = server._subscribe_events()
         server._unsubscribe_events(q)

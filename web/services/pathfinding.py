@@ -84,6 +84,10 @@ class PathfindingDeps:
     # Apply the request's drawing-area / pen-set overrides to the project.
     apply_area: Callable[..., Any]
     apply_drawing_set: Callable[..., Any]
+    # Optional ``(stage, fraction)`` sink for live progress. The run is
+    # synchronous, so this is the only thing the browser hears from a generate
+    # until it finishes.
+    report_progress: Callable[[str, float], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -206,7 +210,10 @@ def _run(session, project, layer, data, deps, wide):
         'status': 'generating',
         'error': '',
     }
-    on_progress = wide.wrap_progress() if wide is not None else None
+    # wrap_progress times each stage for the log and forwards to the SSE sink,
+    # so one callback feeds both the operator's progress bar and the wide event.
+    on_progress = (wide.wrap_progress(deps.report_progress) if wide is not None
+                   else deps.report_progress)
     drawing = pfm.run(img, gen_area, project.drawing_set, params, seed=seed,
                       on_progress=on_progress, paint_loader=project.open_field_mask,
                       draft=draft)
