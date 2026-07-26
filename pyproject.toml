@@ -1,7 +1,12 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
 [project]
 name = "plotterforge"
 version = "1.0.0"
 description = "Turn raster images and procedural drawings into layered, plotter-ready SVG — then preview and plot them on a multi-pen plotter"
+readme = "README.md"
 requires-python = ">=3.13,<3.14"
 dependencies = [
     "numpy>=2.4.6",
@@ -36,16 +41,17 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-# `python -m pytest` prepends the CWD to sys.path; the `pytest` console script
-# does not. Without this, `uv run pytest` collected 53 errors — every test that
-# does `from engine... import ...` failed with ModuleNotFoundError, while
-# `uv run python -m pytest` passed. Verified it is the sys.path and not the
-# stale-venv-shebang issue: with the correct interpreter and the shebang
-# bypassed, `.venv/bin/python .venv/bin/pytest` still could not import `engine`.
-pythonpath = ["."]
 testpaths = ["tests", "web"]
 
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["engine*", "integrations*", "plotter*", "profiling*", "web*"]
+
+[tool.setuptools.package-data]
+web = ["static/**/*"]
+
 [tool.uv]
+package = true
 conflicts = [
     [
         { extra = "cuda" },
