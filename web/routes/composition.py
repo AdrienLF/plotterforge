@@ -17,6 +17,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import time
 from dataclasses import dataclass
 from typing import Any, Callable
 from xml.etree import ElementTree as ET
@@ -145,6 +146,34 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
         session.project.save_composition_layers()
         deps.mark_composition_dirty()
 
+    def source_state():
+        project = session.project
+        path = getattr(project, 'image_path', None)
+        width = height = 0
+        if path and path.exists():
+            try:
+                with Image.open(path) as image:
+                    width, height = image.size
+            except Exception:
+                width = height = 0
+        return {
+            'image_name': getattr(project, 'image_name', ''),
+            'image_url': (
+                f'/api/source-image?v={int(time.time() * 1000)}'
+                if path and path.exists() else None
+            ),
+            'image_width': width,
+            'image_height': height,
+            'regions': [
+                region.to_dict() for region in getattr(project, 'regions', [])
+            ],
+            'selected_region_id': getattr(project, 'selected_region_id', None),
+            'field_masks': [
+                {'id': mask['id'], 'name': mask['name']}
+                for mask in getattr(project, 'field_masks', [])
+            ],
+        }
+
     @routes.route('/api/upload', methods=['POST'])
     def upload():
         f = request.files.get('file')
@@ -162,6 +191,7 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
         return jsonify(
             name=f.filename,
             composition=deps.composition_payload(),
+            **source_state(),
         )
 
     @routes.route('/api/cavalry', methods=['POST'])
@@ -292,10 +322,20 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
             layer.mask = _validate_mask(data['mask'])
         if 'region_id' in data:
             region_id = data.get('region_id') or None
-            if region_id and session.project.get_region(region_id) is None:
-                return jsonify(error='Unknown region'), 404
-            layer.region_id = region_id
             region = session.project.get_region(region_id)
+            if region_id and region is None:
+                return jsonify(error='Unknown region'), 404
+            expected_source_id = str(
+                (layer.source or {}).get('raster_source_layer_id') or layer.id
+            )
+            if (
+                region
+                and getattr(region, 'source_layer_id', '')
+                and region.source_layer_id != expected_source_id
+            ):
+                return jsonify(
+                    error='Region belongs to a different raster layer'), 400
+            layer.region_id = region_id
             layer.occlusion_mask = (
                 layers.region_occlusion_mask(session.project, region, layer)
                 if region else None)
@@ -355,9 +395,15 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
 
     @routes.route('/api/composition/layers/<layer_id>/duplicate', methods=['POST'])
     def api_duplicate_layer(layer_id):
+        source = layer_by_id(layer_id)
         layer = composition().duplicate_layer(layer_id)
         if not layer:
             return jsonify(error='Unknown layer'), 404
+        if (
+            source and source.image_path
+            and hasattr(session.project, 'clone_layer_image')
+        ):
+            session.project.clone_layer_image(source, layer)
         commit()
         return jsonify(
             ok=True,
@@ -381,7 +427,44 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
         name = (data.get('name') or '').strip() or f'Layer {len(comp.layers) + 1}'
         layer = comp.add_layer(_blank_page_svg(comp), name, 'pathfinding', {})
         region_id = data.get('region_id') or None
-        if region_id and session.project.get_region(region_id):
+        region = session.project.get_region(region_id) if region_id else None
+        if region_id and region is None:
+            comp.delete_layer(layer.id)
+            return jsonify(error='Unknown region'), 404
+        requested_source_id = data.get('source_layer_id')
+        source_layer_id = (
+            requested_source_id
+            or (getattr(region, 'source_layer_id', None) if region else None)
+            or getattr(session.project, 'source_layer_id', None)
+        )
+        source_layer = layer_by_id(source_layer_id) if source_layer_id else None
+        if requested_source_id and (
+            source_layer is None or not source_layer.image_path
+        ):
+            comp.delete_layer(layer.id)
+            return jsonify(error='Unknown raster source layer'), 404
+        if (
+            region
+            and getattr(region, 'source_layer_id', '')
+            and source_layer_id != region.source_layer_id
+        ):
+            comp.delete_layer(layer.id)
+            return jsonify(
+                error='Region belongs to a different raster layer'), 400
+        if (
+            source_layer and source_layer.image_path
+            and hasattr(session.project, 'clone_layer_image')
+        ):
+            session.project.clone_layer_image(source_layer, layer)
+            layer.x = source_layer.x
+            layer.y = source_layer.y
+            layer.width = source_layer.width
+            layer.height = source_layer.height
+            layer.scale = source_layer.scale
+            layer.rotation = source_layer.rotation
+            layer.crop = dict(source_layer.crop) if source_layer.crop else None
+            layer.source['raster_source_layer_id'] = source_layer.id
+        if region:
             layer.region_id = region_id
         commit()
         return jsonify(ok=True, composition=deps.composition_payload())
@@ -410,22 +493,34 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
         if not stack:
             return jsonify(error='Nothing to undo'), 400
         snap = stack.pop()
-        session.project.composition = Composition.from_dict(snap['composition'])
+        if hasattr(session.project, 'restore_owned_state'):
+            session.project.restore_owned_state(snap)
+        else:
+            session.project.composition = Composition.from_dict(snap['composition'])
         commit()
         return jsonify(ok=True, undone=snap['label'],
-                       composition=deps.composition_payload())
+                       composition=deps.composition_payload(), **source_state())
 
     @routes.route('/api/composition/layers/<layer_id>', methods=['DELETE'])
     def api_delete_layer(layer_id):
         layer = layer_by_id(layer_id)
         if layer is not None:
             deps.push_undo(f'delete “{layer.name}”')
-        if not composition().delete_layer(layer_id):
+        delete = getattr(
+            session.project,
+            'delete_composition_layer',
+            composition().delete_layer,
+        )
+        if not delete(layer_id):
             return jsonify(error='Unknown layer'), 404
+        cache = getattr(session, 'field_preview_cache', None)
+        if cache is not None:
+            cache.clear()
         commit()
         return jsonify(
             ok=True,
             composition=deps.composition_payload(),
+            **source_state(),
         )
 
     @routes.route('/api/composition/layers/<layer_id>/move', methods=['POST'])
@@ -444,12 +539,12 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
         layer = layer_by_id(layer_id)
         if not layer:
             return jsonify(error='Unknown layer'), 404
-        if layer.kind != 'raster':
-            # Project source images may remain available to explicit analysis
-            # tools, but visual raster bytes are owned only by raster layers.
+        if layer.kind not in ('raster', 'pathfinding'):
             return jsonify(error='Layer has no raster source'), 404
-        path = session.project.dir / layer.image_path if layer.image_path else None
-        if path is None or not path.exists():
+        if not layer.image_path:
+            return jsonify(error='Layer has no raster source'), 404
+        path = session.project.dir / layer.image_path
+        if not path.exists():
             return jsonify(error='Layer image missing'), 404
         return send_file(path)
 
@@ -459,10 +554,12 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
         layer = layer_by_id(layer_id)
         if not layer:
             return jsonify(error='Unknown layer'), 404
-        if layer.kind != 'raster':
+        if layer.kind not in ('raster', 'pathfinding'):
             return jsonify(error='Layer has no raster source'), 404
-        path = session.project.dir / layer.image_path if layer.image_path else None
-        if path is None or not path.exists():
+        if not layer.image_path:
+            return jsonify(error='Layer has no raster source'), 404
+        path = session.project.dir / layer.image_path
+        if not path.exists():
             return jsonify(error='Layer image missing'), 404
         with Image.open(path) as source:
             image = source.convert('RGBA')

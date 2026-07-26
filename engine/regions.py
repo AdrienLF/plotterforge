@@ -40,6 +40,7 @@ class Region:
     id: str
     name: str
     mask_path: str
+    source_layer_id: str = ""
     bbox_px: dict | None = None
     positive_points: list[dict] = field(default_factory=list)
     negative_points: list[dict] = field(default_factory=list)
@@ -52,6 +53,7 @@ class Region:
             "id": self.id,
             "name": self.name,
             "mask_path": self.mask_path,
+            "source_layer_id": self.source_layer_id,
             "bbox_px": self.bbox_px,
             "positive_points": self.positive_points,
             "negative_points": self.negative_points,
@@ -67,6 +69,7 @@ class Region:
             id=str(data.get("id") or uuid.uuid4().hex[:10]),
             name=str(data.get("name") or "Region"),
             mask_path=str(data.get("mask_path") or ""),
+            source_layer_id=str(data.get("source_layer_id") or ""),
             bbox_px=_bbox(data.get("bbox_px")),
             positive_points=_point_list(data.get("positive_points")),
             negative_points=_point_list(data.get("negative_points")),

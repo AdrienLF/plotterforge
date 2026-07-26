@@ -33,6 +33,7 @@ class FakeRegion:
     def __init__(self, region_id="r1", name="Head"):
         self.id = region_id
         self.name = name
+        self.source_layer_id = ""
         self.bbox_px = {"x": 0, "y": 0, "width": 4, "height": 4}
 
 
@@ -48,10 +49,15 @@ class FakeProject:
         self.drawing_set = DrawingSet()
         self.regions = {}
         self.saves = 0
-        self.image_path = None
-        if with_image:
-            self.image_path = root / "source.png"
-            Image.new("RGB", (8, 8), "white").save(self.image_path)
+        self.with_image = with_image
+        (root / "layers").mkdir(exist_ok=True)
+
+    def attach_layer_image(self, layer):
+        if not self.with_image:
+            return
+        layer.image_path = f"layers/{layer.id}.png"
+        Image.new("RGB", (8, 8), "white").save(
+            self.dir / layer.image_path)
 
     def save_composition_layers(self):
         self.saves += 1
@@ -59,19 +65,17 @@ class FakeProject:
     def get_region(self, region_id):
         return self.regions.get(region_id)
 
-    def open_image(self):
-        if self.image_path is None or not self.image_path.exists():
-            return None
-        return Image.open(self.image_path).convert("RGB")
-
-    def open_region_image(self, region_id):
-        return self.open_image()
-
     def open_region_mask(self, region_id):
         return None
 
     def open_layer_image(self, layer):
-        return self.open_image()
+        path = self.dir / layer.image_path if layer.image_path else None
+        if path is None or not path.exists():
+            return None
+        return Image.open(path).convert("RGB")
+
+    def open_layer_region_image(self, layer, region_id):
+        return self.open_layer_image(layer)
 
     def open_field_mask(self, fid):
         return None
@@ -136,8 +140,10 @@ class ServiceTestCase(unittest.TestCase):
         self.pfm_runs.append(vals)
         return []
 
-    def add_layer(self, name="Layer", svg=LAYER_A, kind="svg"):
-        return self.project.composition.add_layer(svg, name, kind, {})
+    def add_layer(self, name="Layer", svg=LAYER_A, kind="pathfinding"):
+        layer = self.project.composition.add_layer(svg, name, kind, {})
+        self.project.attach_layer_image(layer)
+        return layer
 
     def run_generate(self, layer_id, data=None):
         return pathfinding.generate_layer_pathfinding(
@@ -163,6 +169,7 @@ class SuccessfulRunTest(ServiceTestCase):
 
     def test_standalone_pathfinding_output_is_always_paths_only(self):
         layer = self.add_layer()
+        owned_image = layer.image_path
         layer.display_mode = "both"
 
         self.run_generate(
@@ -172,6 +179,7 @@ class SuccessfulRunTest(ServiceTestCase):
 
         self.assertEqual(layer.kind, "pathfinding")
         self.assertEqual(layer.display_mode, "pathfinding")
+        self.assertEqual(layer.image_path, owned_image)
 
     def test_the_run_registers_with_the_session(self):
         # Unregistered, a generate is invisible to the project-transition guard
@@ -267,14 +275,14 @@ class FailureTest(ServiceTestCase):
         self.assertEqual(self.project.saves, 0)
 
     def test_missing_source_image(self):
-        self.project.image_path = None
         layer = self.add_layer()
+        layer.image_path = ""
         self.project.saves = 0
 
         with self.assertRaises(pathfinding.NoSourceImage) as caught:
             self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID})
 
-        self.assertEqual(str(caught.exception), "No image loaded")
+        self.assertEqual(str(caught.exception), "Layer has no raster source")
         self.assertIs(caught.exception.project, self.project)
         self.assertEqual(layer.pathfinding_style["status"], "error")
         self.assertEqual(self.project.saves, 1,
@@ -302,7 +310,7 @@ class FailureTest(ServiceTestCase):
 
     def test_unopenable_image(self):
         layer = self.add_layer()
-        self.project.open_image = lambda: None
+        self.project.open_layer_image = lambda target: None
 
         with self.assertRaises(pathfinding.SourceImageUnavailable):
             self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID})

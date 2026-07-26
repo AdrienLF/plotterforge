@@ -109,6 +109,10 @@ def installed_layer(client, complete_session, tmp_path, monkeypatch):
         "pathfinding",
         {"pfm_id": pfm_id, "params": {}},
     )
+    source = project.source_layer()
+    assert source is not None
+    assert project.clone_layer_image(source, layer)
+    layer.source["raster_source_layer_id"] = source.id
     layer.pathfinding_style = {
         "enabled": True,
         "pfm_id": pfm_id,

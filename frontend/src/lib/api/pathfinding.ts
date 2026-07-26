@@ -58,8 +58,8 @@ export async function patchLayerStyle(layerId: string, patch: Record<string, any
 export async function generateLayerPathfinding(id: string, opts: { draft?: boolean } = {}) {
   const layer = studio.composition.layers.find((item) => item.id === id);
   if (!layer) return;
-  if (!studio.imageUrl) {
-    pushLog("Load an image first");
+  if (!layer.image_path) {
+    pushLog("This layer has no raster source");
     return;
   }
   const style = layerStyle(layer);

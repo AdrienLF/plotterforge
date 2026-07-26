@@ -77,7 +77,7 @@ def mask_outline_path(mask, layer_w, layer_h):
 
 
 def region_occlusion_mask(project, region, layer):
-    image = project.open_image()
+    image = project.open_layer_image(layer)
     if image is None:
         return None
     image_w, image_h = image.size

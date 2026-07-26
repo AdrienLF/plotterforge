@@ -187,7 +187,19 @@ class SmartRegionLayerApiTest(unittest.TestCase):
         project_mod.PROJECTS_DIR = self._orig_dir
         self._tmp.cleanup()
 
-    def test_region_pathfinding_layer_does_not_expose_source_as_raster(self):
+    def _add_pathfinding(self, name, region_id=None):
+        data = {"name": name}
+        if region_id is not None:
+            data["region_id"] = region_id
+        response = self.client.post("/api/composition/add-layer", json=data)
+        self.assertEqual(response.status_code, 200)
+        layer_id = response.get_json()["composition"]["layers"][-1]["id"]
+        return next(
+            layer for layer in server.SESSION.project.composition.layers
+            if layer.id == layer_id
+        )
+
+    def test_unbacked_pathfinding_layer_does_not_borrow_active_source(self):
         layer = server.SESSION.project.composition.add_layer(
             '<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"></svg>',
             "Face",
@@ -206,19 +218,8 @@ class SmartRegionLayerApiTest(unittest.TestCase):
         )
 
     def test_layer_style_generation_updates_only_target_layer(self):
-        target = server.SESSION.project.composition.add_layer(
-            '<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"><path d="M0 0 L1 1"/></svg>',
-            "Face",
-            "pathfinding",
-            {},
-        )
-        target.region_id = self.region.id
-        other = server.SESSION.project.composition.add_layer(
-            '<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"><path d="M2 2 L3 3"/></svg>',
-            "Background",
-            "pathfinding",
-            {},
-        )
+        target = self._add_pathfinding("Face", self.region.id)
+        other = self._add_pathfinding("Background")
         old_other_svg = other.svg
         fake_pfm = mock.Mock()
         fake_pfm.id = "fake_pfm"
@@ -243,17 +244,16 @@ class SmartRegionLayerApiTest(unittest.TestCase):
         self.assertEqual(layers[target.id]["pathfinding_style"]["status"], "clean")
         self.assertEqual(layers[target.id]["pathfinding_style"]["pfm_id"], fake_pfm.id)
         self.assertEqual(layers[target.id]["source"]["region_id"], self.region.id)
-        self.assertEqual(layers[target.id]["occlusion_mask"], {"type": "rect", "x": 2.5, "y": 3.3333, "width": 5.0, "height": 3.3333})
+        self.assertEqual(
+            layers[target.id]["occlusion_mask"],
+            {"type": "rect", "x": 1.0, "y": 1.0,
+             "width": 2.0, "height": 1.0},
+        )
 
     def test_layer_style_generation_without_region_uses_whole_image(self):
         # Path finding is an effect on the layer; a region is optional. Without
         # one it runs on the whole image and occludes the full layer footprint.
-        target = server.SESSION.project.composition.add_layer(
-            '<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"></svg>',
-            "Whole",
-            "pathfinding",
-            {},
-        )
+        target = self._add_pathfinding("Whole")
         fake_pfm = mock.Mock()
         fake_pfm.id = "fake_pfm"
         fake_pfm.name = "Fake PFM"
@@ -278,21 +278,16 @@ class SmartRegionLayerApiTest(unittest.TestCase):
         self.assertIsNone(layer["source"]["region_id"])
         self.assertEqual(
             layer["occlusion_mask"],
-            {"type": "rect", "x": 0.0, "y": 0.0, "width": 10.0, "height": 10.0},
+            {"type": "rect", "x": 0.0, "y": 0.0,
+             "width": 4.0, "height": 3.0},
         )
 
     def test_explicit_null_region_overrides_stored_source_region(self):
         # Regression: switching a layer that was generated with a region back to
         # "Whole image" must regenerate without the region, not silently re-use
         # the old region from layer.source.
-        target = server.SESSION.project.composition.add_layer(
-            '<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"></svg>',
-            "Face",
-            "pathfinding",
-            {},
-        )
-        target.region_id = self.region.id
-        target.source = {"region_id": self.region.id}
+        target = self._add_pathfinding("Face", self.region.id)
+        target.source["region_id"] = self.region.id
         fake_pfm = mock.Mock()
         fake_pfm.id = "fake_pfm"
         fake_pfm.name = "Fake PFM"
@@ -323,6 +318,7 @@ class SmartRegionLayerApiTest(unittest.TestCase):
         self.assertEqual(len(layers), before + 1)
         new = layers[-1]
         self.assertEqual(new["kind"], "pathfinding")
+        self.assertTrue(new["image_path"])
         self.assertEqual(payload["composition"]["selected_layer_id"], new["id"])
         self.assertNotIn("<path", new["svg"])
 

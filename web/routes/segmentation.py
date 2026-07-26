@@ -28,6 +28,7 @@ from engine import fields
 from engine.pfm import REGISTRY, get as get_pfm
 from engine.regions import mask_bbox
 from integrations.sam2 import LocalSam2Adapter
+from web import layers
 from web.contracts import Composition as CompositionContract, RegionsPayload
 from web.obslog import WideEvent
 
@@ -129,9 +130,6 @@ def create_segmentation_routes(deps: SegmentationRouteDeps) -> Blueprint:
         # plus raster layer) is slow enough to overlap a project switch, so it
         # registers as an operation and writes to the project it captured.
         with session.operation('an image import') as project:
-            # The source image still backs regions (SAM) and field masks; the
-            # raster layer is what the user sees and transforms.
-            project.set_image(data, f.filename)
             # Fit (never crop) the image into the drawing area and centre it
             # there; the user is free to move / resize / rotate it afterwards.
             ix, iy, iw, ih = project.area.inner_rect_mm()
@@ -146,6 +144,9 @@ def create_segmentation_routes(deps: SegmentationRouteDeps) -> Blueprint:
             layer.x = ix + (iw - w_mm) / 2
             layer.y = iy + (ih - h_mm) / 2
             project.set_layer_image(layer, data, f.filename)
+            # Segmentation/paint tools point at this real layer. No second
+            # project-global copy is written.
+            project.activate_source_layer(layer, f.filename)
             if not session.save_layers_if_current(project):
                 return jsonify(
                     error='Project changed while importing; image discarded'), 409
@@ -221,6 +222,11 @@ def create_segmentation_routes(deps: SegmentationRouteDeps) -> Blueprint:
             mask = _image_from_data_url(data.get('mask_png'))
         except Exception as exc:
             return jsonify(error=f'Invalid mask: {exc}'), 400
+        if (
+            hasattr(session.project, 'source_layer')
+            and session.project.source_layer() is None
+        ):
+            return jsonify(error='No image layer selected'), 400
         if data.get('invert'):
             from PIL import ImageOps
 
@@ -260,6 +266,7 @@ def create_segmentation_routes(deps: SegmentationRouteDeps) -> Blueprint:
     def api_regions_delete(region_id):
         if not session.project.delete_region(region_id):
             return jsonify(error='Unknown region'), 404
+        session.field_preview_cache.clear()
         return jsonify(ok=True, **regions_payload())
 
     @routes.route('/api/regions/<region_id>/mask')
@@ -286,6 +293,11 @@ def create_segmentation_routes(deps: SegmentationRouteDeps) -> Blueprint:
             image = _image_from_data_url(data.get('image'))
         except Exception as exc:
             return jsonify(error=f'Invalid image: {exc}'), 400
+        if (
+            hasattr(session.project, 'source_layer')
+            and session.project.source_layer() is None
+        ):
+            return jsonify(error='No image layer selected'), 400
         mask = session.project.add_field_mask(
             str(data.get('name') or 'Field mask'), image)
         return jsonify(ok=True, field_mask={'id': mask['id'], 'name': mask['name']})
@@ -315,6 +327,7 @@ def create_segmentation_routes(deps: SegmentationRouteDeps) -> Blueprint:
     def api_field_mask_delete(fid):
         if not session.project.delete_field_mask(fid):
             return jsonify(error='Unknown field mask'), 404
+        session.field_preview_cache.clear()
         return jsonify(ok=True)
 
     # Resolved-field preview for the binding editor: grayscale PNG of the param's
@@ -341,18 +354,26 @@ def create_segmentation_routes(deps: SegmentationRouteDeps) -> Blueprint:
         if binding is None:
             return jsonify(error='No binding for this parameter'), 404
         key = (layer_id, param_name, json.dumps(binding, sort_keys=True),
-               project.image_name)
+               layer.image_path)
         png = session.field_preview_cache.get(key)
         if png is None:
             import numpy as np
             region_id = layer.region_id or (layer.source or {}).get('region_id')
-            img = (project.open_region_image(region_id)
-                   if project.get_region(region_id) else project.open_image())
+            img = (
+                project.open_layer_region_image(layer, region_id)
+                if project.get_region(region_id)
+                else project.open_layer_image(layer)
+            )
             if img is None:
-                return jsonify(error='No image available'), 404
-            work = project.area.prepare_image(img)
+                return jsonify(error='Layer has no raster source'), 404
+            work = layers.layer_drawing_area(project, layer).prepare_image(img)
             seed = int((style.get('params') or {}).get('seed', 0) or 0)
-            ctx = fields.FieldContext(work, seed, project.open_field_mask)
+            paint_loader = (
+                lambda field_id: project.open_layer_field_mask(layer, field_id)
+                if hasattr(project, 'open_layer_field_mask')
+                else project.open_field_mask(field_id)
+            )
+            ctx = fields.FieldContext(work, seed, paint_loader)
             if binding['kind'] == 'orientation':
                 raster = fields.resolve_orientation(binding, ctx)
                 norm = (raster % np.pi) / np.pi

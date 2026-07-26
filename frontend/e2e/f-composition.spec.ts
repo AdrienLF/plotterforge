@@ -126,12 +126,12 @@ test("deleting the last raster layer leaves an empty canvas", async ({
   await expect(page.locator(".layer")).toHaveCount(0);
   await expect(page.locator(".source-frame")).toHaveCount(0);
   await expect(page.locator(".page .placeholder")).toHaveText(
-    "Add or import a layer to begin",
+    "Import an image to begin",
   );
 
-  // Deleting the layer does not discard the project-level source image: it
-  // remains available for an explicit region-selection or field-paint flow.
-  expect((await request.get(`${baseURL}/api/source-image`)).ok()).toBeTruthy();
+  // The imported bytes belonged to that layer; no project-global fallback is
+  // allowed to survive its deletion.
+  expect((await request.get(`${baseURL}/api/source-image`)).status()).toBe(404);
 });
 
 test("deleting a raster then adding path finding cannot restore its image", async ({
@@ -184,6 +184,20 @@ test("deleting a raster then adding path finding cannot restore its image", asyn
       )
     ).status(),
   ).toBe(404);
+  expect((await request.get(`${baseURL}/api/source-image`)).status()).toBe(404);
+
+  await page.getByRole("button", { name: "Apply / Regenerate" }).click();
+  await expect(page.locator(".status .log")).toContainText(
+    "This layer has no raster source",
+  );
+  const afterApply = await waitForComposition(
+    request,
+    baseURL!,
+    (candidate) => candidate.layers[0]?.id === pathfindingLayerId,
+    "read the blank pathfinding layer after Apply",
+  );
+  expect(afterApply.layers[0].image_path).toBe("");
+  expect(afterApply.layers[0].svg).not.toMatch(/<(?:path|line|circle)\b/);
 });
 
 test("undoing raster deletion restores the raster layer and canvas", async ({
@@ -212,6 +226,7 @@ test("undoing raster deletion restores the raster layer and canvas", async ({
   await expect(page.locator(".layer-raster")).toBeVisible();
   await expect(page.locator(".layer .raster-thumbnail")).toBeVisible();
   await expect(page.locator(".page .placeholder")).toHaveCount(0);
+  expect((await request.get(`${baseURL}/api/source-image`)).ok()).toBeTruthy();
 });
 
 // F3: X/Y numeric inputs move the layer without forcing it back onto the page.

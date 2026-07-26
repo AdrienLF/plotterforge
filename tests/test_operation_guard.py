@@ -54,6 +54,9 @@ class _TempProject:
     def set_layer_image(self, layer, data, filename):
         pass
 
+    def activate_source_layer(self, layer, filename):
+        pass
+
     def add_version(self, thumbnail, name="", notes=""):
         class Version:
             def to_dict(self):

@@ -7,7 +7,9 @@ under ``~/.plotterforge/projects/<id>/``.
 
 from __future__ import annotations
 
+import copy
 import hashlib
+import io
 import json
 import logging
 import os
@@ -36,7 +38,9 @@ PROJECTS_DIR = WORKSPACE / "projects"
 #       independent (and never-written) A3 constant.
 #   2 — layer SVGs use content-addressed paths so the manifest and its assets
 #       can be committed without invalidating the previous project snapshot.
-SCHEMA_VERSION = 2
+#   3 — raster bytes are unique, layer-owned assets; the analysis source is a
+#       layer id rather than a second project-global copy of the imported file.
+SCHEMA_VERSION = 3
 
 _LOG = logging.getLogger(__name__)
 
@@ -81,6 +85,7 @@ class Project:
         self.dir = PROJECTS_DIR / pid
         self.name = "Untitled"
         self.image_name = ""
+        self.source_layer_id: str | None = None
         self.area = DrawingArea()
         self.drawing_set = DrawingSet()
         self.composition = Composition()
@@ -110,7 +115,17 @@ class Project:
 
     @property
     def image_path(self) -> Path | None:
-        return self.dir / self.image_name if self.image_name else None
+        layer = self.source_layer()
+        return self.dir / layer.image_path if layer and layer.image_path else None
+
+    def source_layer(self):
+        if not self.source_layer_id:
+            return None
+        return next(
+            (layer for layer in self.composition.layers
+             if layer.id == self.source_layer_id),
+            None,
+        )
 
     # ── persistence ──────────────────────────────────────────────────────────
     def ensure_dirs(self) -> None:
@@ -124,6 +139,7 @@ class Project:
             "id": self.id,
             "name": self.name,
             "image_name": self.image_name,
+            "source_layer_id": self.source_layer_id,
             "area": self.area.to_dict(),
             "drawing_set": self.drawing_set.to_dict(),
             "composition": self.composition.to_dict(),
@@ -182,6 +198,8 @@ class Project:
             d = json.loads(f.read_text())
             p.name = d.get("name", "Untitled")
             p.image_name = d.get("image_name", "")
+            p.source_layer_id = d.get("source_layer_id") or None
+            legacy_image_path = p.dir / p.image_name if p.image_name else None
             p.area = DrawingArea.from_dict(d.get("area"))
             p.drawing_set = DrawingSet.from_dict(d.get("drawing_set"))
             p.composition = Composition.from_dict(d.get("composition"))
@@ -197,6 +215,15 @@ class Project:
             p.pfm_id = d.get("pfm_id", "voronoi_stippling")
             p.params = d.get("params", {})
             p.versions = [Version.from_dict(v) for v in d.get("versions", [])]
+            schema_version = int(d.get("schema_version", 0) or 0)
+            if schema_version < 3:
+                p._migrate_raster_ownership(legacy_image_path)
+            else:
+                before = json.dumps(p.to_dict(), sort_keys=True)
+                p._enforce_raster_ownership()
+                p._reconcile_source_state()
+                if json.dumps(p.to_dict(), sort_keys=True) != before:
+                    p.save_composition_layers()
         # Migration (schema_version 0 -> 1). Older manifests carry a page that
         # was never written and is therefore still A3, even when the drawing
         # area says otherwise. The drawing area wins: it is what the panel has
@@ -218,6 +245,8 @@ class Project:
         """
         with self._save_lock:
             self.ensure_dirs()
+            self._enforce_raster_ownership()
+            self._reconcile_source_state()
             previous_paths = {
                 layer.id: layer.svg_path for layer in self.composition.layers
             }
@@ -242,8 +271,7 @@ class Project:
                 raise
 
             # Post-commit GC: a failure here wastes disk space but cannot damage
-            # the newly committed project. Raster-layer images may be shared by
-            # duplicated layers, so preserve exact referenced filenames.
+            # the newly committed project.
             referenced = {
                 Path(rel).name
                 for layer in self.composition.layers
@@ -256,6 +284,293 @@ class Project:
                         path.unlink()
                     except OSError as exc:
                         _LOG.warning("could not remove obsolete layer asset %s: %s", path, exc)
+
+    # ── raster ownership invariants ─────────────────────────────────────────
+    @staticmethod
+    def _image_layer(layer) -> bool:
+        return layer.kind in ("raster", "pathfinding")
+
+    def _canonical_layer_image_path(self, layer, source: Path) -> tuple[str, Path]:
+        suffix = source.suffix.lower() or ".png"
+        rel = f"layers/{layer.id}{suffix}"
+        return rel, self.dir / rel
+
+    def _enforce_raster_ownership(self) -> None:
+        """Make every image-backed layer own one unique file.
+
+        Imported SVG, generator and Cavalry layers are vector-only. Image
+        layers are canonicalised to ``layers/<layer-id>.<ext>`` so duplicate,
+        version and legacy manifests cannot quietly share one mutable raster.
+        """
+        self.ensure_dirs()
+        for layer in self.composition.layers:
+            if not self._image_layer(layer):
+                layer.image_path = ""
+                layer.region_id = None
+                continue
+            if not layer.image_path:
+                continue
+            source = self.dir / layer.image_path
+            if not source.exists():
+                layer.image_path = ""
+                continue
+            rel, target = self._canonical_layer_image_path(layer, source)
+            if source != target:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+            layer.image_path = rel
+
+    def _reconcile_source_state(self) -> None:
+        layer = self.source_layer()
+        path = self.dir / layer.image_path if layer and layer.image_path else None
+        if layer and self._image_layer(layer) and path and path.exists():
+            return
+        old_id = self.source_layer_id
+        if old_id:
+            self._clear_source_derivatives({old_id})
+        self.source_layer_id = None
+        self.image_name = ""
+
+    def _migrate_raster_ownership(self, legacy_image_path: Path | None) -> None:
+        """Convert the pre-v3 project-global source into independent layer files."""
+        self.ensure_dirs()
+        legacy_exists = bool(legacy_image_path and legacy_image_path.exists())
+        for layer in self.composition.layers:
+            if not self._image_layer(layer):
+                layer.image_path = ""
+                continue
+            current = self.dir / layer.image_path if layer.image_path else None
+            generated_pathfinding = (
+                layer.kind == "pathfinding"
+                and bool((layer.source or {}).get("pfm_id"))
+            )
+            if (
+                (not current or not current.exists())
+                and legacy_exists
+                and (layer.kind == "raster" or generated_pathfinding)
+            ):
+                rel, target = self._canonical_layer_image_path(
+                    layer, legacy_image_path)
+                shutil.copy2(legacy_image_path, target)
+                layer.image_path = rel
+
+        candidates = [
+            layer for layer in self.composition.layers
+            if layer.kind == "raster" and layer.image_path
+            and (self.dir / layer.image_path).exists()
+        ]
+        if not self.source_layer_id and candidates:
+            self.source_layer_id = candidates[-1].id
+        source = self.source_layer()
+        if source:
+            self.image_name = str(
+                source.source.get("filename") or self.image_name or source.name)
+        for region in self.regions:
+            if not region.source_layer_id:
+                region.source_layer_id = self.source_layer_id or ""
+        for mask in self.field_masks:
+            mask.setdefault("source_layer_id", self.source_layer_id or "")
+
+        self.save_composition_layers()
+        if legacy_exists and legacy_image_path != self.image_path:
+            try:
+                legacy_image_path.unlink()
+            except OSError:
+                pass
+
+    @staticmethod
+    def _without_field_mask_refs(params: dict, removed_ids: set[str]) -> dict:
+        params = dict(params or {})
+        bindings = dict(params.get("field_bindings") or {})
+        cleaned = {}
+        for name, binding in bindings.items():
+            binding = dict(binding or {})
+            rows = [
+                dict(row) for row in binding.get("layers") or []
+                if not (
+                    row.get("type") == "paint"
+                    and str(row.get("paint_id") or "") in removed_ids
+                )
+            ]
+            if rows:
+                binding["layers"] = rows
+                cleaned[name] = binding
+        if cleaned:
+            params["field_bindings"] = cleaned
+        else:
+            params.pop("field_bindings", None)
+        return params
+
+    def _scrub_layer_references(
+        self,
+        region_ids: set[str],
+        field_ids: set[str],
+        source_layer_ids: set[str],
+    ) -> None:
+        for layer in self.composition.layers:
+            changed = False
+            if layer.region_id in region_ids:
+                layer.region_id = None
+                layer.occlusion_mask = None
+                changed = True
+            source = dict(layer.source or {})
+            if source.get("region_id") in region_ids:
+                source.pop("region_id", None)
+                source.pop("region_name", None)
+                changed = True
+            if source.get("raster_source_layer_id") in source_layer_ids:
+                source.pop("raster_source_layer_id", None)
+                changed = True
+            if field_ids and source.get("params"):
+                source["params"] = self._without_field_mask_refs(
+                    source["params"], field_ids)
+                changed = True
+            layer.source = source
+
+            style = dict(layer.pathfinding_style or {})
+            if field_ids and style.get("params"):
+                style["params"] = self._without_field_mask_refs(
+                    style["params"], field_ids)
+                changed = True
+            cache = dict(style.get("cache") or {})
+            if cache.get("region_id") in region_ids:
+                cache.pop("region_id", None)
+                style["cache"] = cache
+                changed = True
+            if changed and style:
+                style["status"] = "stale"
+                style["error"] = ""
+                layer.pathfinding_style = style
+        if field_ids:
+            self.params = self._without_field_mask_refs(self.params, field_ids)
+
+    def _clear_source_derivatives(
+        self, source_layer_ids: set[str] | None = None
+    ) -> None:
+        source_layer_ids = set(source_layer_ids or [])
+        remove_all = not source_layer_ids
+        include_unowned = bool(
+            self.source_layer_id
+            and self.source_layer_id in source_layer_ids
+        )
+        removed_regions = [
+            region for region in self.regions
+            if remove_all or (include_unowned and not region.source_layer_id)
+            or region.source_layer_id in source_layer_ids
+        ]
+        removed_fields = [
+            mask for mask in self.field_masks
+            if remove_all or (include_unowned and not mask.get("source_layer_id"))
+            or mask.get("source_layer_id") in source_layer_ids
+        ]
+        region_ids = {region.id for region in removed_regions}
+        field_ids = {str(mask.get("id")) for mask in removed_fields}
+        for region in removed_regions:
+            for rel in (region.mask_path, region.preview_path):
+                if rel:
+                    try:
+                        (self.dir / rel).unlink()
+                    except FileNotFoundError:
+                        pass
+        for mask in removed_fields:
+            if mask.get("path"):
+                try:
+                    (self.dir / mask["path"]).unlink()
+                except FileNotFoundError:
+                    pass
+        self.regions = [r for r in self.regions if r.id not in region_ids]
+        self.field_masks = [
+            m for m in self.field_masks if str(m.get("id")) not in field_ids
+        ]
+        if self.selected_region_id in region_ids:
+            self.selected_region_id = None
+        self._scrub_layer_references(
+            region_ids, field_ids, source_layer_ids)
+
+    def activate_source_layer(self, layer, filename: str) -> None:
+        if not self._image_layer(layer) or not layer.image_path:
+            raise ValueError("Source layer has no raster")
+        previous = self.source_layer_id
+        if previous:
+            self._clear_source_derivatives({previous})
+        self.source_layer_id = layer.id
+        self.image_name = str(filename or layer.name)
+
+    def delete_composition_layer(self, layer_id: str) -> bool:
+        layer = next(
+            (item for item in self.composition.layers if item.id == layer_id),
+            None,
+        )
+        if layer is None:
+            return False
+        self._clear_source_derivatives({layer_id})
+        if self.source_layer_id == layer_id:
+            self.source_layer_id = None
+            self.image_name = ""
+        return self.composition.delete_layer(layer_id)
+
+    def clone_layer_image(self, source_layer, target_layer) -> bool:
+        source = self.open_layer_image_path(source_layer)
+        if source is None:
+            target_layer.image_path = ""
+            return False
+        rel, target = self._canonical_layer_image_path(target_layer, source)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+        target_layer.image_path = rel
+        return True
+
+    def open_layer_image_path(self, layer) -> Path | None:
+        rel = getattr(layer, "image_path", "")
+        path = self.dir / rel if rel else None
+        return path if path and path.exists() else None
+
+    def owned_state_snapshot(self) -> dict:
+        rels = {
+            rel
+            for layer in self.composition.layers
+            for rel in (getattr(layer, "image_path", ""),)
+            if rel
+        }
+        rels.update(
+            rel for region in self.regions
+            for rel in (region.mask_path, region.preview_path) if rel
+        )
+        rels.update(
+            str(mask.get("path")) for mask in self.field_masks if mask.get("path")
+        )
+        assets = {}
+        for rel in rels:
+            path = self.dir / rel
+            if path.exists():
+                assets[rel] = path.read_bytes()
+        return {
+            "composition": self.composition.to_dict(include_svg=True),
+            "source_layer_id": self.source_layer_id,
+            "image_name": self.image_name,
+            "regions": copy.deepcopy(
+                [region.to_dict() for region in self.regions]),
+            "selected_region_id": self.selected_region_id,
+            "field_masks": copy.deepcopy(self.field_masks),
+            "params": copy.deepcopy(self.params),
+            "assets": assets,
+        }
+
+    def restore_owned_state(self, snapshot: dict) -> None:
+        self.composition = Composition.from_dict(
+            copy.deepcopy(snapshot.get("composition")))
+        self.source_layer_id = snapshot.get("source_layer_id") or None
+        self.image_name = str(snapshot.get("image_name") or "")
+        self.regions = [
+            Region.from_dict(data) for data in snapshot.get("regions") or []
+        ]
+        self.selected_region_id = snapshot.get("selected_region_id") or None
+        self.field_masks = copy.deepcopy(snapshot.get("field_masks") or [])
+        self.params = copy.deepcopy(snapshot.get("params") or self.params)
+        for rel, data in (snapshot.get("assets") or {}).items():
+            path = self.dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
 
     # ── regions ─────────────────────────────────────────────────────────────
     def get_region(self, region_id: str | None) -> Region | None:
@@ -281,6 +596,7 @@ class Project:
             id=rid,
             name=name or "Region",
             mask_path=mask_path,
+            source_layer_id=self.source_layer_id or "",
             bbox_px=bbox_px,
             positive_points=list(positive_points or []),
             negative_points=list(negative_points or []),
@@ -325,7 +641,8 @@ class Project:
                     (self.dir / rel).unlink()
                 except FileNotFoundError:
                     pass
-        self.save()
+        self._scrub_layer_references({region_id}, set(), set())
+        self.save_composition_layers()
         return True
 
     def open_region_mask(self, region_id: str):
@@ -339,7 +656,13 @@ class Project:
             return mask.convert("L")
 
     def open_region_image(self, region_id: str):
-        image = self.open_image()
+        region = self.get_region(region_id)
+        layer = next(
+            (item for item in self.composition.layers
+             if region and item.id == region.source_layer_id),
+            None,
+        )
+        image = self.open_layer_image(layer) if layer else None
         mask = self.open_region_mask(region_id)
         if image is None or mask is None:
             return None
@@ -357,7 +680,12 @@ class Project:
         rel = f"fields/{fid}.png"
         (self.dir / rel).parent.mkdir(parents=True, exist_ok=True)
         image.convert("L").save(self.dir / rel)
-        mask = {"id": fid, "name": str(name or "Field mask"), "path": rel}
+        mask = {
+            "id": fid,
+            "name": str(name or "Field mask"),
+            "path": rel,
+            "source_layer_id": self.source_layer_id or "",
+        }
         self.field_masks.append(mask)
         self.save()
         return mask
@@ -372,6 +700,21 @@ class Project:
         with Image.open(path) as img:
             return img.convert("L")
 
+    def open_layer_field_mask(self, layer, fid: str | None):
+        mask = self.get_field_mask(fid)
+        expected_source_id = str(
+            (layer.source or {}).get("raster_source_layer_id") or layer.id
+        )
+        if (
+            mask is None
+            or (
+                mask.get("source_layer_id")
+                and mask.get("source_layer_id") != expected_source_id
+            )
+        ):
+            return None
+        return self.open_field_mask(fid)
+
     def delete_field_mask(self, fid: str) -> bool:
         mask = self.get_field_mask(fid)
         if mask is None:
@@ -381,26 +724,31 @@ class Project:
             (self.dir / mask["path"]).unlink()
         except FileNotFoundError:
             pass
-        self.save()
+        self._scrub_layer_references(set(), {fid}, set())
+        self.save_composition_layers()
         return True
 
     # ── source image ─────────────────────────────────────────────────────────
     def set_image(self, data: bytes, filename: str) -> None:
+        """Compatibility helper: import/replace an actual raster layer.
+
+        There is deliberately no project-global source file. Callers that only
+        need an analysis source still get one, but it is a real layer-owned
+        raster and follows the same deletion rules as the UI import route.
+        """
         self.ensure_dirs()
-        if self.regions:
-            for region in self.regions:
-                for rel in (region.mask_path, region.preview_path):
-                    if rel:
-                        try:
-                            (self.dir / rel).unlink()
-                        except FileNotFoundError:
-                            pass
-            self.regions = []
-            self.selected_region_id = None
-        suffix = Path(filename).suffix.lower() or ".png"
-        self.image_name = f"source{suffix}"
-        (self.dir / self.image_name).write_bytes(data)
-        self.save()
+        layer = self.source_layer()
+        if layer is None:
+            with Image.open(io.BytesIO(data)) as image:
+                width, height = image.size
+            layer = self.composition.add_raster_layer(
+                Path(filename).stem or "Image", width, height,
+                {"filename": filename,
+                 "natural_width": width, "natural_height": height},
+            )
+        self.set_layer_image(layer, data, filename)
+        self.activate_source_layer(layer, filename)
+        self.save_composition_layers()
 
     def open_image(self) -> Image.Image | None:
         ip = self.image_path
@@ -416,15 +764,32 @@ class Project:
         suffix = Path(filename).suffix.lower() or ".png"
         layer.image_path = f"layers/{layer.id}{suffix}"
         (self.dir / layer.image_path).write_bytes(data)
-        self.save()
 
     def open_layer_image(self, layer) -> Image.Image | None:
-        rel = getattr(layer, "image_path", "")
-        path = (self.dir / rel) if rel else None
-        if path and path.exists():
+        path = self.open_layer_image_path(layer) if layer is not None else None
+        if path:
             with Image.open(path) as image:
                 return image.copy()
         return None
+
+    def open_layer_region_image(self, layer, region_id: str):
+        region = self.get_region(region_id)
+        expected_source_id = str(
+            (layer.source or {}).get("raster_source_layer_id") or layer.id
+        )
+        if (
+            region is None
+            or (
+                region.source_layer_id
+                and region.source_layer_id != expected_source_id
+            )
+        ):
+            return None
+        image = self.open_layer_image(layer)
+        mask = self.open_region_mask(region_id)
+        if image is None or mask is None:
+            return None
+        return apply_mask_to_alpha(image, mask)
 
     # ── versions ─────────────────────────────────────────────────────────────
     def add_version(
@@ -447,10 +812,20 @@ class Project:
         vdir.mkdir(parents=True, exist_ok=True)
         thumbnail.save(vdir / "thumb.png")
         composition_snapshot = f"versions/{vid}/composition.json"
+        snapshot = self.composition.to_dict(include_svg=True)
+        for item in snapshot["layers"]:
+            rel = item.get("image_path") or ""
+            source = self.dir / rel if rel else None
+            if source and source.exists():
+                saved_rel = (
+                    f"versions/{vid}/rasters/{item['id']}{source.suffix.lower() or '.png'}"
+                )
+                target = self.dir / saved_rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(source, target)
+                item["image_path"] = saved_rel
         (self.dir / composition_snapshot).write_text(
-            json.dumps(self.composition.to_dict(include_svg=True), indent=2),
-            encoding="utf-8",
-        )
+            json.dumps(snapshot, indent=2), encoding="utf-8")
         v = Version(
             id=vid,
             name=name or self.pfm_id.replace("_", " ").title(),
@@ -495,6 +870,24 @@ class Project:
         self.drawing_set = DrawingSet.from_dict(v.drawing_set)
         if restored_composition is not None:
             self.composition = restored_composition
+            candidates = [
+                layer for layer in self.composition.layers
+                if layer.image_path and self._image_layer(layer)
+            ]
+            named = next(
+                (
+                    layer for layer in reversed(candidates)
+                    if str(layer.source.get("filename") or "") == v.image_name
+                ),
+                None,
+            )
+            source = named or next(
+                (layer for layer in reversed(candidates) if layer.kind == "raster"),
+                None,
+            )
+            self.source_layer_id = source.id if source else None
+            self.image_name = str(v.image_name or (
+                source.source.get("filename") if source else "") or "")
             # The snapshot carries whatever page it was saved with (A3 for any
             # version taken before the page was derived). The restored area is
             # authoritative, so re-derive rather than trust the snapshot.

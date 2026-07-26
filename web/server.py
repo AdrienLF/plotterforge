@@ -746,8 +746,13 @@ _UNDO_MAX = 10
 def _push_undo(label):
     try:
         stack = SESSION.undo_stacks.setdefault(SESSION.project.id, [])
-        stack.append({'label': label,
-                      'composition': _composition().to_dict(include_svg=True)})
+        if hasattr(SESSION.project, 'owned_state_snapshot'):
+            snapshot = SESSION.project.owned_state_snapshot()
+        else:
+            snapshot = {
+                'composition': _composition().to_dict(include_svg=True),
+            }
+        stack.append({'label': label, **snapshot})
         del stack[:-_UNDO_MAX]
     except Exception:   # snapshots are best-effort; never block the operation
         pass

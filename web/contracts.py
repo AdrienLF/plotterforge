@@ -208,6 +208,7 @@ class Region(TypedDict):
     id: str
     name: str
     mask_path: str
+    source_layer_id: str
     bbox_px: BoundingBox | None
     positive_points: list[Point]
     negative_points: list[Point]

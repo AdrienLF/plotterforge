@@ -202,6 +202,7 @@ export interface Region {
   id: string;
   name: string;
   mask_path: string;
+  source_layer_id: string;
   bbox_px: BoundingBox | null;
   positive_points: Array<Point>;
   negative_points: Array<Point>;

@@ -24,7 +24,6 @@ from dataclasses import dataclass
 from typing import Any, Callable
 
 from engine import accel, fields, svg_io
-from engine.composition import parse_svg_size_mm
 from engine.params import validate
 from engine.pfm import REGISTRY, get as get_pfm
 from web import layers
@@ -151,10 +150,12 @@ def _record_failure(session, project, layer, message):
 
 
 def _run(session, project, layer, data, deps, wide):
-    is_raster_layer = layer.kind == 'raster' and bool(layer.image_path)
-    if not is_raster_layer and (
-            project.image_path is None or not project.image_path.exists()):
-        raise NoSourceImage('No image loaded')
+    image_backed = (
+        layer.kind in ('raster', 'pathfinding')
+        and bool(layer.image_path)
+    )
+    if not image_backed:
+        raise NoSourceImage('Layer has no raster source')
     style = layers.normalize_pathfinding_style(
         layer.pathfinding_style, project.pfm_id)
     pfm_id = data.get('pfm_id') or style.get('pfm_id') or project.pfm_id
@@ -169,11 +170,14 @@ def _run(session, project, layer, data, deps, wide):
         region_id = data.get('region_id') or None
     else:
         region_id = layer.region_id or (layer.source or {}).get('region_id')
-    if is_raster_layer:
-        region_id = None  # regions are masks on the project source image
     region = project.get_region(region_id) if region_id else None
     if region_id and region is None:
         raise UnknownRegion(f'Unknown region {region_id!r}')
+    if region is not None:
+        source_layer_id = str(
+            (layer.source or {}).get('raster_source_layer_id') or layer.id)
+        if region.source_layer_id and region.source_layer_id != source_layer_id:
+            raise UnknownRegion('Region belongs to a different raster layer')
     deps.apply_area(data.get('area'), project=project)
     deps.apply_drawing_set(data.get('drawing_set'), project=project)
     pfm = get_pfm(pfm_id)
@@ -189,13 +193,13 @@ def _run(session, project, layer, data, deps, wide):
     if wide is not None:
         wide.set(pfm_id=pfm_id, region_id=region_id or '-', seed=seed,
                  params=params_summary(params), backend=accel.backend_name())
-    # No region -> the effect runs on the whole layer image.
-    if is_raster_layer:
-        img = project.open_layer_image(layer)
-        gen_area = layers.layer_drawing_area(project, layer)
-    else:
-        img = project.open_region_image(region_id) if region else project.open_image()
-        gen_area = project.area
+    # Every PFM reads the raster owned by its target layer. There is no project
+    # fallback: deleting a layer therefore removes the only possible input.
+    img = (
+        project.open_layer_region_image(layer, region_id)
+        if region else project.open_layer_image(layer)
+    )
+    gen_area = layers.layer_drawing_area(project, layer)
     if img is None:
         raise SourceImageUnavailable('No image available')
     draft = bool(data.get('draft'))
@@ -213,8 +217,13 @@ def _run(session, project, layer, data, deps, wide):
     # so one callback feeds both the operator's progress bar and the wide event.
     on_progress = (wide.wrap_progress(deps.report_progress) if wide is not None
                    else deps.report_progress)
+    paint_loader = (
+        lambda field_id: project.open_layer_field_mask(layer, field_id)
+        if hasattr(project, 'open_layer_field_mask')
+        else project.open_field_mask(field_id)
+    )
     drawing = pfm.run(img, gen_area, project.drawing_set, params, seed=seed,
-                      on_progress=on_progress, paint_loader=project.open_field_mask,
+                      on_progress=on_progress, paint_loader=paint_loader,
                       draft=draft)
     if wide is not None:
         try:  # logging is best-effort — never let metric extraction break generation
@@ -223,16 +232,16 @@ def _run(session, project, layer, data, deps, wide):
         except Exception:
             pass
     _stamp_layer(project, layer, drawing, data, params, pfm_id, region,
-                 style, draft, is_raster_layer)
+                 style, draft)
     return drawing
 
 
 def _stamp_layer(project, layer, drawing, data, params, pfm_id, region, style,
-                 draft, is_raster_layer):
+                 draft):
     """Write the run's output and provenance onto the layer."""
     svg = svg_io.to_svg(drawing)
     layer.svg = svg
-    if is_raster_layer:
+    if layer.kind == 'raster':
         # The strokes live in layer-local mm: the layer keeps its raster
         # identity, size and transform, and the svg rides along with them.
         if not data.get('display_mode') and layer.display_mode == 'raster':
@@ -247,13 +256,13 @@ def _stamp_layer(project, layer, drawing, data, params, pfm_id, region, style,
             'drawing_set': project.drawing_set.to_dict(),
         }
     else:
-        layer.width, layer.height = parse_svg_size_mm(svg)
+        # Pathfinding layers retain the geometry and raster asset they were
+        # created with; the generated SVG uses that same layer-local area.
         layer.kind = 'pathfinding'
         layer.region_id = region.id if region else None
-        # Standalone pathfinding output is vector-only. The source image remains
-        # an analysis input, not display content owned by this layer.
         layer.display_mode = 'pathfinding'
         layer.source = {
+            **layer.source,
             'pfm_id': pfm_id,
             'params': params,
             'area': project.area.to_dict(),

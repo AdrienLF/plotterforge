@@ -5,11 +5,42 @@ import { studio, pushLog, reportError } from "../state.svelte";
 import { plotPlayback } from "../plotPlayback.svelte";
 import type {
   CompositionPayload,
+  FieldMask,
   MaskShape,
+  Region,
 } from "../generated/contracts";
 import { jget, jpost } from "./http";
 import { restoreGeneratorLayer } from "./generators";
 import { refreshEstimate } from "./plotting";
+
+type SourceStatePayload = {
+  image_name?: string;
+  image_url?: string | null;
+  image_width?: number;
+  image_height?: number;
+  regions?: Region[];
+  selected_region_id?: string | null;
+  field_masks?: FieldMask[];
+};
+
+function applySourceState(payload: SourceStatePayload) {
+  if (!("image_url" in payload)) return;
+  studio.imageUrl = payload.image_url ?? null;
+  studio.imageName = payload.image_name ?? "";
+  studio.imageW = payload.image_width ?? 0;
+  studio.imageH = payload.image_height ?? 0;
+  studio.regions = payload.regions ?? [];
+  studio.selectedRegionId = payload.selected_region_id ?? null;
+  studio.fieldMasks = payload.field_masks ?? [];
+  if (!studio.imageUrl) {
+    studio.regionSelecting = false;
+    studio.fieldPaint = null;
+    studio.regionDraftMask = null;
+    studio.regionDraftBbox = null;
+    studio.regionPositivePoints = [];
+    studio.regionNegativePoints = [];
+  }
+}
 
 export function applyComposition(payload: CompositionPayload, resetPreview = true) {
   if (payload?.composition) studio.composition = payload.composition;
@@ -76,8 +107,10 @@ export async function newLayer() {
 // Create a concrete, selectable empty path-finding layer (Photoshop-style
 // "new layer" you then apply an algorithm to via the Path Finding window).
 export async function addPathfindingLayer(region_id?: string | null) {
+  const sourceLayer = studio.selectedLayer;
   const j = await jpost<CompositionPayload>("/api/composition/add-layer", {
     region_id: region_id ?? undefined,
+    source_layer_id: sourceLayer?.image_path ? sourceLayer.id : undefined,
   });
   applyComposition(j);
   await refreshEstimate(true);
@@ -125,19 +158,24 @@ export async function duplicateLayer(id: string) {
 }
 
 export async function deleteLayer(id: string) {
-  const j = await jpost<CompositionPayload>(
+  const j = await jpost<CompositionPayload & SourceStatePayload>(
     `/api/composition/layers/${id}`,
     undefined,
     "DELETE",
   );
   applyComposition(j);
+  applySourceState(j);
   await refreshEstimate(true);
 }
 
 export async function undoComposition() {
   try {
-    const j = await jpost<CompositionPayload>("/api/composition/undo", {});
+    const j = await jpost<CompositionPayload & SourceStatePayload>(
+      "/api/composition/undo",
+      {},
+    );
     applyComposition(j);
+    applySourceState(j);
     pushLog(`Undid ${j.undone ?? "last change"}`);
     await refreshEstimate(true);
   } catch (e) {
@@ -159,7 +197,7 @@ export async function uploadSvg(file: File) {
   const fd = new FormData();
   fd.append("file", file);
   const r = await fetch("/api/upload", { method: "POST", body: fd });
-  const j = (await r.json()) as CompositionPayload & {
+  const j = (await r.json()) as CompositionPayload & SourceStatePayload & {
     name: string;
     error?: string;
   };
@@ -168,8 +206,8 @@ export async function uploadSvg(file: File) {
     throw new Error(j.error || "SVG upload failed");
   }
   applyComposition(j);
-  studio.imageUrl = null;
-  studio.imageName = j.name;
+  applySourceState(j);
+  if (!j.image_url) studio.imageName = j.name;
   studio.processing = false;
   studio.progress = 0;
   studio.status = "Ready";

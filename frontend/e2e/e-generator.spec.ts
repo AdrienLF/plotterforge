@@ -71,7 +71,7 @@ test("deleted import cannot reappear behind a generated layer", async ({
   await page.locator(".layer").locator('button[title="Delete"]').click();
   await expect(page.locator(".layer")).toHaveCount(0);
   await expect(page.locator(".page .placeholder")).toHaveText(
-    "Add or import a layer to begin",
+    "Import an image to begin",
   );
 
   await page.getByRole("button", { name: "＋ Generator" }).click();
@@ -87,7 +87,7 @@ test("deleted import cannot reappear behind a generated layer", async ({
   );
   expect(fallback.status()).toBe(404);
   expect((await fallback.json()).error).toBe("Layer has no raster source");
-  expect((await request.get(`${baseURL}/api/source-image`)).ok()).toBeTruthy();
+  expect((await request.get(`${baseURL}/api/source-image`)).status()).toBe(404);
 });
 
 // E3: Auto redraws an existing generate layer; disabling it requires an explicit Generate.

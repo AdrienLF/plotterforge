@@ -184,7 +184,9 @@ class ImageApiTest(unittest.TestCase):
             f"/api/composition/layers/{broken_raster.id}/raster"
         )
         self.assertEqual(response.status_code, 404)
-        self.assertEqual(response.get_json()["error"], "Layer image missing")
+        self.assertEqual(
+            response.get_json()["error"], "Layer has no raster source"
+        )
 
 
 if __name__ == "__main__":

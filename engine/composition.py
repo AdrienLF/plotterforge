@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import io
 import json
 import re
@@ -134,7 +135,7 @@ class CompositionLayer:
     mask: dict | None = None
     scale: float = 1.0
     rotation: float = 0.0         # degrees, about the layer content centre
-    image_path: str = ""          # raster layers: image file relative to project dir
+    image_path: str = ""          # raster/pathfinding source owned by this layer
     region_id: str | None = None
     display_mode: str = "pathfinding"
     occlude_below: bool = False
@@ -153,9 +154,9 @@ class CompositionLayer:
             "width": self.width,
             "height": self.height,
             "svg_path": self.svg_path,
-            "source": self.source,
-            "crop": self.crop,
-            "mask": self.mask,
+            "source": copy.deepcopy(self.source),
+            "crop": copy.deepcopy(self.crop),
+            "mask": copy.deepcopy(self.mask),
             "scale": self.scale,
             "rotation": self.rotation,
             "image_path": self.image_path,
@@ -163,8 +164,8 @@ class CompositionLayer:
             "display_mode": self.display_mode,
             "occlude_below": self.occlude_below,
             "occlusion_mode": self.occlusion_mode,
-            "pathfinding_style": self.pathfinding_style,
-            "occlusion_mask": self.occlusion_mask,
+            "pathfinding_style": copy.deepcopy(self.pathfinding_style),
+            "occlusion_mask": copy.deepcopy(self.occlusion_mask),
         }
         if include_svg:
             data["svg"] = self.svg
@@ -317,6 +318,13 @@ def replace_selected_layer(
     layer.height = height
     layer.svg = svg
     layer.source = dict(source or {})
+    # Replacing an image-backed layer with imported/generated vector content
+    # must not leave a hidden raster attached to its new identity.
+    if kind not in ("raster", "pathfinding"):
+        layer.image_path = ""
+        layer.region_id = None
+        layer.display_mode = "pathfinding"
+        layer.occlusion_mask = None
     # Crop/mask/scale are keyed to the previous geometry; reset them on replace.
     layer.crop = None
     layer.mask = None
