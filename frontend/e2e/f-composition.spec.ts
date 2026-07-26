@@ -113,6 +113,14 @@ test("deleting the last raster layer leaves an empty canvas", async ({
   await expect
     .poll(() => thumbnail.evaluate((image: HTMLImageElement) => image.naturalWidth))
     .toBeGreaterThan(0);
+  const frame = page.locator(".layer-thumbnail");
+  const frameBox = await frame.boundingBox();
+  expect(frameBox).not.toBeNull();
+  expect(frameBox!.width / frameBox!.height).toBeCloseTo(297 / 420, 2);
+  await expect(frame).not.toHaveClass(/empty/);
+  expect(
+    await frame.evaluate((element) => getComputedStyle(element).backgroundImage),
+  ).toBe("none");
   await page.locator(".layer").locator('button[title="Delete"]').click();
 
   await expect(page.locator(".layer")).toHaveCount(0);

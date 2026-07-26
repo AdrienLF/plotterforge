@@ -38,6 +38,15 @@ test("E2: default generator produces drawing geometry", async ({ page, request, 
   const initial = await waitForGeneratedLayer(request, baseURL!);
   expect(initial.layers[0]?.svg).toMatch(DRAWING_SHAPE);
   await expect(page.locator(".status .state")).toHaveText("Ready", { timeout: 60_000 });
+
+  // Generated linework sits on a quiet page-colour background. The
+  // transparency checkerboard is reserved for genuinely empty layers.
+  const thumbnail = page.locator(".layer-thumbnail");
+  await expect(thumbnail).not.toHaveClass(/empty/);
+  await expect(thumbnail.locator(".vector-thumbnail")).toBeVisible();
+  expect(
+    await thumbnail.evaluate((element) => getComputedStyle(element).backgroundImage),
+  ).toBe("none");
 });
 
 test("deleted import cannot reappear behind a generated layer", async ({

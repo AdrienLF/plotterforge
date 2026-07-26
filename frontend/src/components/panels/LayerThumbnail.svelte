@@ -1,14 +1,21 @@
 <script lang="ts">
+  import { svgHasVisibleArtwork } from "../../lib/layerPreview";
   import { layerShowsRaster } from "../../lib/sceneGeometry";
-  import type { CompositionLayerT } from "../../lib/types";
+  import type { CompositionLayerT, CompositionT } from "../../lib/types";
 
-  let { layer }: { layer: CompositionLayerT } = $props();
+  let {
+    layer,
+    page,
+  }: {
+    layer: CompositionLayerT;
+    page: CompositionT["page"];
+  } = $props();
 
   const showsRaster = $derived(layerShowsRaster(layer) && !!layer.image_path);
   const showsPaths = $derived(
     (layer.pathfinding_style?.enabled ?? true) &&
       layer.display_mode !== "raster" &&
-      !!layer.svg,
+      svgHasVisibleArtwork(layer.svg),
   );
   const rasterUrl = $derived(
     `/api/composition/layers/${layer.id}/thumbnail?v=${encodeURIComponent(layer.image_path)}`,
@@ -22,6 +29,7 @@
   class="layer-thumbnail"
   class:empty={!showsRaster && !showsPaths}
   data-kind={layer.kind}
+  style={`aspect-ratio: ${page.width} / ${page.height}`}
   aria-hidden="true"
 >
   {#if showsRaster}
@@ -36,27 +44,20 @@
   .layer-thumbnail {
     position: relative;
     width: 46px;
-    height: 46px;
     overflow: hidden;
     border: 1px solid var(--line);
     border-radius: 3px;
-    background:
-      linear-gradient(45deg, #252a31 25%, transparent 25%),
-      linear-gradient(-45deg, #252a31 25%, transparent 25%),
-      linear-gradient(45deg, transparent 75%, #252a31 75%),
-      linear-gradient(-45deg, transparent 75%, #252a31 75%),
-      #f7f7f7;
-    background-position:
-      0 0,
-      0 4px,
-      4px -4px,
-      -4px 0;
-    background-size: 8px 8px;
+    background-color: #fff;
   }
   .layer-thumbnail.empty {
-    background:
-      linear-gradient(135deg, transparent 48%, var(--line) 49%, var(--line) 51%, transparent 52%),
-      var(--panel);
+    background-color: #f5f6f7;
+    background-image: conic-gradient(
+      rgb(17 24 39 / 6%) 25%,
+      transparent 0 50%,
+      rgb(17 24 39 / 6%) 0 75%,
+      transparent 0
+    );
+    background-size: 10px 10px;
   }
   img {
     position: absolute;

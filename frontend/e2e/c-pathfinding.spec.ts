@@ -22,6 +22,15 @@ test("C1: add path-finding layer creates stale layer and opens editor", async ({
 
   // The status shows "stale" (no pathfinding has run yet).
   await expect(page.locator(".layer-style em.dirty")).toBeVisible();
+
+  // An SVG document shell is still empty: it gets the subtle transparency
+  // treatment and is not mounted as a misleading vector image.
+  const thumbnail = page.locator(".layer-thumbnail");
+  await expect(thumbnail).toHaveClass(/empty/);
+  await expect(thumbnail.locator(".vector-thumbnail")).toHaveCount(0);
+  expect(
+    await thumbnail.evaluate((element) => getComputedStyle(element).backgroundImage),
+  ).not.toBe("none");
 });
 
 // C3: switching the PFM dropdown reloads the param schema without losing the layer.

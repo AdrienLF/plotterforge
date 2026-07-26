@@ -169,7 +169,7 @@
             checked={layer.visible}
             onchange={(e) => setVisible(layer.id, (e.target as HTMLInputElement).checked)}
           />
-          <LayerThumbnail {layer} />
+          <LayerThumbnail {layer} page={studio.composition.page} />
           <button class="pick" onclick={() => api.selectLayer(layer.id)}>
             <span>
               {layer.name}
