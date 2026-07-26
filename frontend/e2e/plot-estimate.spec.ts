@@ -55,3 +55,47 @@ test("K1+K5: estimate, then plot against the fake serial", async ({ page, reques
   expect(log.writes.some((c: string) => c.startsWith("G01") || c.startsWith("G00"))).toBeTruthy();
   expect(log.writes).toContain("$H"); // homing cycle
 });
+
+test("plot preview loads playback geometry and viewport canvases", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  const api = (path: string) => `${baseURL}${path}`;
+  await freshProject(request, baseURL!, "E2E plot preview");
+  await request.post(api("/api/image"), {
+    multipart: {
+      file: {
+        name: "sample.png",
+        mimeType: "image/png",
+        buffer: readFileSync(join(ASSETS, "sample.png")),
+      },
+    },
+  });
+  const added = await (
+    await request.post(api("/api/composition/add-layer"), { data: {} })
+  ).json();
+  const layerId: string = added.composition.layers.at(-1).id;
+  const generated = await request.post(
+    api(`/api/composition/layers/${layerId}/pathfinding/generate`),
+    { data: { pfm_id: "spiral", params: {} } },
+  );
+  expect(generated.ok(), "spiral layer generated").toBeTruthy();
+
+  await gotoApp(page);
+  await gotoStep(page, "Plot");
+  await page.locator(".plotter .tabs button", { hasText: "Preview" }).click();
+
+  const previewResponse = page.waitForResponse(
+    (response) =>
+      response.url().endsWith("/api/plot/preview-paths") &&
+      response.request().method() === "GET",
+  );
+  await page.getByRole("button", { name: "Load preview" }).click();
+  expect((await previewResponse).ok()).toBeTruthy();
+
+  await expect(page.getByRole("button", { name: "Play", exact: true })).toBeVisible();
+  await expect(page.locator(".scrubber input[type='range']")).toBeVisible();
+  await expect(page.locator("canvas.plot-ink")).toBeVisible();
+  await expect(page.locator("canvas.plot-live")).toBeVisible();
+});

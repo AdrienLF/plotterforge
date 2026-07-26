@@ -63,7 +63,7 @@ class LayerSource(TypedDict):
     pfm_id: NotRequired[str]
     bridge: NotRequired[str]
     live: NotRequired[bool]
-    session: NotRequired[str]
+    session: NotRequired[str | None]
     filename: NotRequired[str]
     natural_width: NotRequired[int]
     natural_height: NotRequired[int]

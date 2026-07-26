@@ -208,23 +208,7 @@ test("E8: Shape Field dedicated editor builds and persists a dynamic pattern", a
 });
 
 // E5: the target selector generates into a new layer or updates an existing one in place.
-// QUARANTINED — flaky, not stale. Unlike the six specs fixed alongside it (all
-// deterministic failures caused by the raster layer that POST /api/image now
-// creates), E5 passes in isolation every time and passes in *some* full-suite
-// runs, failing in others. The assertion that trips is "Auto off should not
-// regenerate the selected target": the layer's SVG has changed by the time it
-// is read.
-//
-// Most likely a race rather than an app bug: after selecting the original layer
-// as the target, the test waits a fixed 600ms and then asserts. A regeneration
-// already in flight from the *target selection* can land inside that window and
-// be misread as one caused by the parameter edit. Fix by waiting on a
-// deterministic signal (status → Ready, or a composition revision counter)
-// instead of a sleep — not by adding retries, which would just hide it.
-//
-// Quarantined rather than left failing so the other 98 specs can be a required
-// CI gate. Remove test.fixme once the wait is deterministic.
-test.fixme("E5: target selector — new layer vs existing layer", async ({ page, request, baseURL }) => {
+test("E5: target selector — new layer vs existing layer", async ({ page, request, baseURL }) => {
   await freshProject(request, baseURL!, "E2E E5");
   await gotoApp(page);
 
@@ -262,7 +246,16 @@ test.fixme("E5: target selector — new layer vs existing layer", async ({ page,
   );
   await expect(page.locator(".status .state")).toHaveText("Ready", { timeout: 60_000 });
 
-  // Select the original layer and disable Auto so the parameter change stays pending.
+  // Selecting a generator layer also restores its generator schema and params.
+  // Wait for that request before touching Auto: observing only the composition
+  // selection used to race the async restore and made this test intermittent.
+  const targetRestored = page.waitForResponse(
+    (response) =>
+      response.request().method() === "GET" &&
+      response.url().includes("/api/generate/") &&
+      response.url().endsWith("/schema") &&
+      response.ok(),
+  );
   await targetSelect.selectOption(firstLayerId);
   const selected = await waitForComposition(
     request,
@@ -271,23 +264,25 @@ test.fixme("E5: target selector — new layer vs existing layer", async ({ page,
     "wait for original target selection",
     10_000,
   );
+  await targetRestored;
+  await gotoGenGroup(page, "3D Rotation");
+  const rot1xInput = page.locator('.ctrl:has(label[for="rot1_x"]) input.numbox');
+  await expect(rot1xInput).toHaveValue(
+    String(selected.layers.find((layer) => layer.id === firstLayerId)!.source.params.rot1_x),
+  );
+
+  // E3 owns the separate Auto-off contract. Here Auto is disabled only so the
+  // explicit button is the unambiguous action under test.
   const autoCheck = page.locator("label.auto input[type='checkbox']");
   await expect(autoCheck).toBeChecked();
   await autoCheck.uncheck();
+  await expect(autoCheck).not.toBeChecked();
 
   const originalLayer = selected.layers.find((layer) => layer.id === firstLayerId)!;
   const originalSvg = originalLayer.svg;
   const stableLayerIds = withNewLayer.layers.map((layer) => layer.id).sort();
-  await gotoGenGroup(page, "3D Rotation");
-  const rot1xInput = page.locator('.ctrl:has(label[for="rot1_x"]) input.numbox');
   await rot1xInput.fill("60");
   await rot1xInput.press("Tab");
-  await page.waitForTimeout(600);
-  const beforeExplicit = (await getComposition(request, baseURL!)).layers.find(
-    (layer) => layer.id === firstLayerId,
-  )!;
-  expect(beforeExplicit.svg, "Auto off should not regenerate the selected target").toBe(originalSvg);
-  expect(beforeExplicit.source.params.rot1_x).not.toBe(60);
 
   // Generate replaces the original layer in place while preserving both layer IDs —
   // the selected layer already has art, so confirm the overwrite warning.

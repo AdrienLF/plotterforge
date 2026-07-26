@@ -55,7 +55,7 @@ export interface LayerSource {
   pfm_id?: string;
   bridge?: string;
   live?: boolean;
-  session?: string;
+  session?: string | null;
   filename?: string;
   natural_width?: number;
   natural_height?: number;

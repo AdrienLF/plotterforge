@@ -41,11 +41,9 @@ jobs:
         run: npm test
         working-directory: frontend
 
-  # End-to-end suite — a required gate. Six specs (C3, C12, F2, G5, J4, M1)
-  # failed on main until they were fixed: all were stale assertions written
-  # before POST /api/image created a raster layer of its own, so a project that
-  # legitimately holds two layers looked wrong to tests expecting one. E5 is
-  # quarantined with test.fixme (genuinely flaky, see the note on it).
+  # End-to-end suite — a required gate. Browser contracts are asserted here
+  # through observable requests, state and rendering rather than Python tests
+  # that search the TypeScript/Svelte source text.
   e2e:
     runs-on: ubuntu-latest
     timeout-minutes: 30

@@ -34,9 +34,14 @@ Budgets live in `perf/budgets.json` — over-budget logs a warning, it never fai
 
 ## Layout
 
-The suite currently contains 17 spec files and 85 serial Chromium tests covering 74 of the 87 catalogued story IDs. Specs combine direct API setup with real UI interactions so expensive setup stays fast while user-visible behavior remains end-to-end.
+Specs combine direct API setup with real UI interactions so expensive setup
+stays fast while user-visible behavior remains end-to-end. Frontend contracts
+belong in one of three executable places: `svelte-check` for component/type
+structure, `src/**/*.test.ts` for pure logic, or Playwright for observable
+browser behavior. Tests must not protect behavior by searching Svelte or
+TypeScript source text.
 
-Thirteen story IDs are intentionally deferred: A5, D1-D6, F6, F8-F10, H6, and K10. See `USER_STORIES.md` for their requirements.
+See `USER_STORIES.md` for the current story inventory and deferred work.
 
 - `fixtures.ts` — app helpers (`gotoApp`, `importImage`, `runPathFinding`, `gotoStep`) + the
   `recordPerf` fixture.

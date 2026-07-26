@@ -169,10 +169,10 @@ logged; other valid packages still load.
 
 ## Verification checklist
 
-- Run the frontend documentation contract:
-  `.venv/bin/python -m pytest tests/test_frontend_contracts.py::FrontendContractsTest::test_cavalry_tessellation_guides_are_linked_and_complete -q`
-- Run the full frontend contracts:
-  `.venv/bin/python -m pytest tests/test_frontend_contracts.py -q`
+- Run the structured documentation checks:
+  `uv run --frozen pytest -q tests/test_docs.py`
+- Run the tessellation API and package tests:
+  `uv run --frozen pytest -q tests/test_tessellation_api.py tests/test_tessellation_library.py`
 - Check whitespace:
   `git diff --check`
 - Manual smoke test with real Cavalry when available:

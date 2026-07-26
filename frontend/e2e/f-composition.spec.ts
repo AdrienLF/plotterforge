@@ -89,8 +89,8 @@ test("F7: duplicate and delete layer", async ({ page, request, baseURL }) => {
   await expect(page.locator(".layer").first()).not.toContainText("copy");
 });
 
-// F3: X/Y numeric inputs in the Composition step move the layer.
-test("F3: layer X/Y inputs update position in the backend", async ({ page, request, baseURL }) => {
+// F3: X/Y numeric inputs move the layer without forcing it back onto the page.
+test("F3: layer position persists beyond the page boundary", async ({ page, request, baseURL }) => {
   const id = await setupOneLayer(request, baseURL!, "E2E F3");
   await gotoApp(page);
   await gotoStep(page, "Compose");
@@ -103,16 +103,41 @@ test("F3: layer X/Y inputs update position in the backend", async ({ page, reque
   const before = await (await request.get(`${baseURL}/api/composition`)).json();
   const xBefore: number = before.composition.layers.find((l: { id: string }) => l.id === id)?.x ?? 0;
 
-  // Change X to a different value (move 50mm from origin).
-  await page.locator("#layer-x").fill("50");
+  // Negative placement is deliberate: the working viewport allows overflow
+  // while export applies the physical page clip.
+  await page.locator("#layer-x").fill("-25");
   await page.locator("#layer-x").press("Tab");
 
-  await page.waitForTimeout(300);
-  const after = await (await request.get(`${baseURL}/api/composition`)).json();
-  const xAfter: number = after.composition.layers.find((l: { id: string }) => l.id === id)?.x ?? 0;
-
-  // Layer x should have changed from its previous value.
+  const moved = await waitForComposition(
+    request,
+    baseURL!,
+    (composition) =>
+      composition.layers.find((layer) => layer.id === id)?.x === -25,
+    "wait for off-page layer placement",
+  );
+  const xAfter = moved.layers.find((layer) => layer.id === id)?.x;
+  expect(xAfter).toBe(-25);
   expect(xAfter).not.toBeCloseTo(xBefore, 0);
+});
+
+test("Cavalry button creates an armed selected layer", async ({ page, request, baseURL }) => {
+  await freshProject(request, baseURL!, "E2E Cavalry layer");
+  await gotoApp(page);
+
+  await page.getByRole("button", { name: "＋ Cavalry", exact: true }).click();
+  const composition = await waitForComposition(
+    request,
+    baseURL!,
+    (value) =>
+      value.layers.length === 1 &&
+      value.layers[0].source?.bridge === "cavalry" &&
+      value.selected_layer_id === value.layers[0].id,
+    "wait for armed Cavalry layer",
+  );
+
+  expect(composition.layers[0].source.live).toBe(true);
+  expect(composition.layers[0].source.session).toBeNull();
+  await expect(page.locator(".layer")).toContainText("Cavalry 1");
 });
 
 // F4: Scale % input resizes the layer proportionally.
