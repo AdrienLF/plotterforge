@@ -19,6 +19,7 @@ from engine.composition import (
     replace_selected_layer,
 )
 from engine.geometry import clip_polyline_polygon, point_in_polygon
+from web.routes import artifacts
 import web.server as server
 
 
@@ -470,7 +471,10 @@ class CompositionApiTest(unittest.TestCase):
             on_progress(0, 1)  # raises __stopped__
             return "<svg/>"
 
-        with mock.patch.object(server, "compose_visible_svg", fake_compose):
+        # Patched where export uses it. web.server still imports its own
+        # compose_visible_svg for recomposition; patching that one would leave
+        # this test passing against an unpatched export.
+        with mock.patch.object(artifacts, "compose_visible_svg", fake_compose):
             response = self.client.get("/api/export")
 
         self.assertEqual(response.status_code, 409)

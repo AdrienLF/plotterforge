@@ -106,6 +106,53 @@ def test_library_surface_is_served_by_its_own_blueprint():
         assert owners.get(path) == "libraries", path
 
 
+def test_generation_surface_is_served_by_its_own_blueprint():
+    owners = _owners(create_app({"TESTING": True}))
+
+    for path in (
+        "/api/pfm/list",
+        "/api/pfm/<pfm_id>/schema",
+        "/api/generate/list",
+        "/api/generate/<gid>/schema",
+        "/api/generate",
+    ):
+        assert owners.get(path) == "generation", path
+
+
+def test_artifact_surface_is_served_by_its_own_blueprint():
+    owners = _owners(create_app({"TESTING": True}))
+
+    for path in (
+        "/api/area",
+        "/api/pens",
+        "/api/pens/library/<name>",
+        "/api/versions",
+        "/api/versions/<vid>",
+        "/api/versions/<vid>/load",
+        "/api/versions/<vid>/move",
+        "/api/versions/clear",
+        "/api/version-thumb/<vid>",
+        "/api/export",
+        "/api/export/cancel",
+    ):
+        assert owners.get(path) == "artifacts", path
+
+
+def test_the_catch_all_blueprint_serves_only_the_spa_shell():
+    """web.server's own blueprint is down to what the browser loads first.
+
+    Every API family now lives in its own module. A new route appearing here is
+    a signal that it was added to the compatibility module rather than to
+    whichever blueprint owns its subject.
+    """
+    owners = _owners(create_app({"TESTING": True}))
+
+    assert {path for path, owner in owners.items() if owner == "routes"} == {
+        "/",
+        "/favicon.ico",
+    }
+
+
 def test_blueprint_request_hooks_run_on_factory_app():
     created = create_app({"TESTING": True})
     response = created.test_client().get("/favicon.ico")

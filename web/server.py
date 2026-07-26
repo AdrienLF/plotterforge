@@ -1,17 +1,18 @@
-import os, json, threading, queue, time, tempfile, io, math, pickle, hashlib, logging
+import os, json, threading, queue, time, pickle, hashlib, logging
 import contextlib, itertools
 from pathlib import Path
 
-import serial
-from flask import (
-    Blueprint, request, jsonify, Response, send_file, send_from_directory, g,
-)
+from flask import Blueprint, request, jsonify, Response, send_file, g
 
 from web.app import AppComponents, create_app
 from web import obslog
 from web.obslog import WideEvent, params_summary
+from web.routes.artifacts import ArtifactRouteDeps, create_artifact_routes
 from web.routes.composition import (
     CompositionRouteDeps, create_composition_routes,
+)
+from web.routes.generation import (
+    GenerationRouteDeps, create_generation_routes,
 )
 from web.routes.libraries import LibraryRouteDeps, create_library_routes
 from web.routes.machine import MachineRouteDeps, create_machine_routes
@@ -27,25 +28,22 @@ from plotter import grbl as _grbl, paths as _paths
 from plotter.jobs import PlotJobStore
 from plotter.worker import PlotWorker, PlotWorkerDeps
 
-from engine import accel, svg_io
-from engine.canvas import DrawingArea, AREA_PRESETS
-from engine.pens import DrawingSet, PEN_LIBRARIES, library_pens
-from engine.params import schema_json, validate
-from engine.pfm import REGISTRY, get as get_pfm, list_pfms
+from engine import svg_io
+from engine.canvas import DrawingArea
+from engine.pens import DrawingSet
+from engine.params import validate
+# REGISTRY and GENERATORS are unused here but re-exported on purpose: tests
+# install fake PFMs and generators through ``server.REGISTRY`` / ``server.GENERATORS``.
+from engine.pfm import REGISTRY
 from engine.pfm.tessellation import replace_tessellation_pattern
 from engine.pfm.shape_dither import replace_shape_pfm
 from engine.shape_library import ShapeLibrary
 from engine.tessellation_library import TessellationLibrary
-from engine.generate import GENERATORS, get_generator, list_generators
+from engine.generate import GENERATORS, get_generator
 from engine.genframe import apply_framework
-from engine.composition import (
-    compose_visible_svg, layer_svg_zip, replace_selected_layer,
-)
-from engine.geometry import clip_polyline_polygon
-from engine.layer_clip import iter_drawables_with_clips, prune_clip_levels
+from engine.composition import compose_visible_svg, replace_selected_layer
 from engine import project as project_mod
-from engine.project import VersionSnapshotError, get_or_create
-from engine.versioning import render_polyline_thumbnail
+from engine.project import get_or_create
 
 routes = Blueprint('routes', __name__)
 
@@ -915,17 +913,6 @@ library_routes = create_library_routes(
 )
 
 
-@routes.route('/api/pfm/list')
-def api_pfm_list():
-    return jsonify(pfms=list_pfms(), backend=accel.backend_name())
-
-@routes.route('/api/pfm/<pfm_id>/schema')
-def api_pfm_schema(pfm_id):
-    if pfm_id not in REGISTRY:
-        return jsonify(error='Unknown PFM'), 404
-    p = get_pfm(pfm_id)
-    return jsonify(id=p.id, name=p.name, family=p.family, style=p.style,
-                   params=schema_json(p.params))
 
 # Removed: _process_worker and POST /api/process — the legacy whole-image
 # pipeline. It ran a PFM and then wrote the result into a single 'workflow'
@@ -1000,188 +987,46 @@ def _generate_worker(gid, params, seed, request_id=None):
         emit('proc', state='error', msg=str(exc))
         ev.emit('error', level=logging.ERROR, error=str(exc))
 
-@routes.route('/api/generate/list')
-def api_generate_list():
-    return jsonify(generators=list_generators())
 
-@routes.route('/api/generate/<gid>/schema')
-def api_generate_schema(gid):
-    if gid not in GENERATORS:
-        return jsonify(error='Unknown generator'), 404
-    g = get_generator(gid)
-    payload = {'id': g['id'], 'name': g['name'], 'params': schema_json(g['params'])}
-    for key in ('editor', 'defaults', 'shape_types'):
-        if key in g:
-            payload[key] = g[key]
-    return jsonify(payload)
-
-@routes.route('/api/generate', methods=['POST'])
-def api_generate():
+def _set_process_thread(thread):
     global _process_thread
-    with SESSION.lock:
-        data = request.json or {}
-        gid = data.get('generator_id')
-        if gid not in GENERATORS:
-            return jsonify(error='Unknown generator'), 400
-        if _process_thread and _process_thread.is_alive():
-            return jsonify(error='Already busy'), 409
-        params = data.get('params') or {}
-        seed = int(data.get('seed', params.get('seed', 0)) or 0)
-        _clear_last_proc_events()
-        _process_thread = threading.Thread(
-            target=_generate_worker, args=(gid, params, seed, g.request_id), daemon=True)
-        _process_thread.start()
-        return jsonify(ok=True)
-
-@routes.route('/api/area', methods=['GET', 'POST'])
-def api_area():
-    if request.method == 'POST':
-        _area_from(request.json or {})
-        SESSION.project.save()
-    return jsonify(area=SESSION.project.area.to_dict(), presets=AREA_PRESETS)
-
-@routes.route('/api/pens', methods=['GET', 'POST'])
-def api_pens():
-    if request.method == 'POST':
-        _drawing_set_from(request.json or {})
-        SESSION.project.save()
-    return jsonify(drawing_set=SESSION.project.drawing_set.to_dict(),
-                   libraries=list(PEN_LIBRARIES.keys()))
-
-@routes.route('/api/pens/library/<name>')
-def api_pen_library(name):
-    return jsonify(pens=[p.to_dict() for p in library_pens(name)])
-
-@routes.route('/api/versions', methods=['GET', 'POST'])
-def api_versions():
-    if request.method == 'POST':
-        data = request.json or {}
-        # A version snapshots the visible page — layers plus geometry. There is
-        # no longer a second shape for the old single-Drawing pipeline: what you
-        # can see is what gets saved, so hiding every layer means there is
-        # nothing to snapshot rather than a version of invisible content.
-        svg = _ensure_current_svg() if _composition_has_visible_layers() else None
-        if svg is None:
-            return jsonify(error='Nothing to save — process a drawing first'), 400
-        polylines = svg_to_polylines(
-            svg, {**cfg, 'reordering': 'none'}, respect_stop=False
-        )
-        if not polylines:
-            return jsonify(error='Nothing to save — process a drawing first'), 400
-        v = SESSION.project.add_version(
-            render_polyline_thumbnail(polylines),
-            name=data.get('name', ''),
-            notes=data.get('notes', ''),
-        )
-        return jsonify(ok=True, version=v.to_dict())
-    return jsonify(versions=[v.to_dict() for v in SESSION.project.versions])
-
-@routes.route('/api/versions/<vid>', methods=['DELETE', 'PATCH'])
-def api_version(vid):
-    v = SESSION.project.get_version(vid)
-    if not v:
-        return jsonify(error='Unknown version'), 404
-    if request.method == 'DELETE':
-        SESSION.project.delete_version(vid)
-        return jsonify(ok=True)
-    data = request.json or {}
-    if 'rating' in data:
-        v.rating = int(data['rating'])
-    if 'name' in data:
-        v.name = str(data['name'])
-    if 'notes' in data:
-        v.notes = str(data['notes'])
-    SESSION.project.save()
-    return jsonify(ok=True, version=v.to_dict())
-
-@routes.route('/api/versions/<vid>/load', methods=['POST'])
-def api_version_load(vid):
-    version = SESSION.project.get_version(vid)
-    if not version:
-        return jsonify(error='Unknown version'), 404
-    try:
-        if not SESSION.project.load_version(vid):
-            return jsonify(error='Unknown version'), 404
-    except VersionSnapshotError as exc:
-        return jsonify(error=str(exc)), 409
-    p = get_pfm(SESSION.project.pfm_id)
-    payload = dict(ok=True, pfm_id=SESSION.project.pfm_id,
-                   params=SESSION.project.params, schema=schema_json(p.params),
-                   area=SESSION.project.area.to_dict(),
-                   drawing_set=SESSION.project.drawing_set.to_dict())
-    if version.composition_snapshot:
-        _recompose_current_svg()
-        payload['composition'] = _composition_payload()
-    return jsonify(payload)
-
-@routes.route('/api/versions/<vid>/move', methods=['POST'])
-def api_version_move(vid):
-    direction = int((request.json or {}).get('direction', 0))
-    SESSION.project.reorder_version(vid, direction)
-    return jsonify(ok=True, versions=[v.to_dict() for v in SESSION.project.versions])
-
-@routes.route('/api/versions/clear', methods=['POST'])
-def api_versions_clear():
-    SESSION.project.clear_versions()
-    return jsonify(ok=True)
-
-@routes.route('/api/version-thumb/<vid>')
-def api_version_thumb(vid):
-    v = SESSION.project.get_version(vid)
-    if not v:
-        return jsonify(error='Unknown version'), 404
-    return send_file(SESSION.project.dir / v.thumbnail)
-
-@routes.route('/api/export')
-def api_export():
-    """Export the visible page, whole or split into one SVG per layer.
-
-    Composition is the only drawing model, so there is one path here. Export
-    used to fall back to the last generated Drawing when nothing was visible,
-    which meant hiding every layer and exporting handed back the hidden work —
-    and split-export produced per-pen files from that Drawing rather than the
-    per-layer files the composition path produces, so the same button returned
-    two different kinds of zip depending on invisible state.
-    """
-    if not _composition_has_visible_layers():
-        return jsonify(error='Nothing to export'), 400
-    # Composing/clipping a complex multi-layer page can take minutes, so
-    # report per-layer progress over the event stream and let the client
-    # cancel it via /api/export/cancel.
-    _export_stop_event.clear()
-
-    def on_progress(done, total):
-        emit('progress', phase='export', done=done, total=total)
-        if _export_stop_event.is_set():
-            raise RuntimeError('__stopped__')
-
-    try:
-        if request.args.get('split') == '1':
-            data = layer_svg_zip(_composition(), on_progress=on_progress)
-            return send_file(io.BytesIO(data),
-                             mimetype='application/zip',
-                             as_attachment=True,
-                             download_name='plot_layers.zip')
-        svg = compose_visible_svg(_composition(), on_progress=on_progress)
-        return send_file(io.BytesIO(svg.encode()), mimetype='image/svg+xml',
-                         as_attachment=True, download_name='plot.svg')
-    except RuntimeError as exc:
-        if '__stopped__' in str(exc):
-            return jsonify(error='Export canceled', canceled=True), 409
-        raise
+    _process_thread = thread
 
 
-@routes.route('/api/export/cancel', methods=['POST'])
-def api_export_cancel():
-    # Signals an in-flight composition export to abort at its next layer boundary.
-    _export_stop_event.set()
-    return jsonify(ok=True)
+generation_routes = create_generation_routes(
+    GenerationRouteDeps(
+        session=SESSION,
+        get_process_thread=lambda: _process_thread,
+        set_process_thread=_set_process_thread,
+        thread_factory=lambda **kwargs: threading.Thread(**kwargs),
+        generate_worker=_generate_worker,
+        reset_proc_events=_clear_last_proc_events,
+    )
+)
+
+artifact_routes = create_artifact_routes(
+    ArtifactRouteDeps(
+        session=SESSION,
+        settings=cfg,
+        apply_area=_area_from,
+        apply_drawing_set=_drawing_set_from,
+        has_visible_layers=_composition_has_visible_layers,
+        ensure_current_svg=_ensure_current_svg,
+        recompose_current_svg=_recompose_current_svg,
+        composition=_composition,
+        composition_payload=_composition_payload,
+        svg_to_polylines=svg_to_polylines,
+        emit=emit,
+        export_stop_event=_export_stop_event,
+    )
+)
 
 
 # Backwards-compatible import surface for tests and ``python -m web.server``.
 # New WSGI integrations should import ``web.app:create_app`` directly.
 blueprints = (routes, project_routes, composition_routes, segmentation_routes,
-              library_routes, machine_routes, plot_routes)
+              library_routes, generation_routes, artifact_routes,
+              machine_routes, plot_routes)
 app_components = AppComponents(
     blueprints=blueprints,
     before_request=_wide_event_start,
