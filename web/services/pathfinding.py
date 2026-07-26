@@ -128,7 +128,8 @@ def generate_layer_pathfinding(session, layer_id, data, deps, *, wide=None):
             # another project's directory.
             raise ProjectChanged(
                 'Project changed while generating; result discarded', project)
-        session.drawing = drawing
+        # The Drawing itself is not kept in session state: it has already been
+        # serialised onto the layer, and the caller gets it here for run stats.
         project.save_composition_layers()
         session.composition_dirty = True
         return PathfindingResult(drawing=drawing, layer=layer, project=project)

@@ -35,9 +35,6 @@ class Session:
     # re-reading it — see web.server.track_operation.
     project: Project = field(default_factory=lambda: get_or_create("default"))
 
-    # Last engine.Drawing produced, kept for version thumbnails.
-    drawing: Any = None
-
     # The composed page SVG (bytes). May be stale: `composition_dirty` marks it
     # for lazy recomposition rather than rebuilding on every layer nudge.
     current_svg: bytes | None = None
@@ -67,7 +64,6 @@ class Session:
     def reset_for_project(self, project: Project) -> Project:
         """Adopt `project` and drop everything that belonged to the old one."""
         self.project = project
-        self.drawing = None
         self.current_svg = None
         self.composition_dirty = True
         self.placement = {"x": 0.0, "y": 0.0}

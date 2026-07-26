@@ -44,7 +44,6 @@ _CONTAINERS = ("_operations", "_last_events")
 # reference-valued fields can be rebound; containers are restored in place.
 _SESSION_REBOUND = (
     "project",
-    "drawing",
     "current_svg",
     "composition_dirty",
     "placement",

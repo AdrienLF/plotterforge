@@ -80,7 +80,6 @@ class FakeProject:
 class FakeSession:
     def __init__(self, project):
         self.project = project
-        self.drawing = None
         self.composition_dirty = False
 
 
@@ -143,7 +142,7 @@ class SuccessfulRunTest(ServiceTestCase):
         self.assertEqual(layer.pathfinding_style["pfm_id"], TEST_PFM_ID)
         self.assertEqual(layer.source["pfm_id"], TEST_PFM_ID)
         self.assertEqual(self.project.saves, 1)
-        self.assertIs(self.session.drawing, result.drawing)
+        self.assertIsNotNone(result.drawing)
         self.assertTrue(self.session.composition_dirty)
 
     def test_records_provenance_and_an_occlusion_footprint(self):
@@ -310,7 +309,6 @@ class ProjectSwitchTest(ServiceTestCase):
         self.assertEqual(self.project.saves, 0)
         self.assertEqual(elsewhere.saves, 0,
                          "the old project's layer must not be written into the new one")
-        self.assertIsNone(self.session.drawing)
         self.assertFalse(self.session.composition_dirty)
 
     def test_a_failure_after_a_switch_writes_nothing(self):

@@ -47,7 +47,6 @@ class FakeProject:
 class FakeSession:
     def __init__(self):
         self.project = FakeProject()
-        self.drawing = None
         self.dirty = False
         self.cavalry_pending = None
         self.cavalry_dismissed = None
@@ -105,7 +104,6 @@ class BlueprintHarness:
         if layer is None:
             raise pathfinding.UnknownLayer("Unknown layer")
         drawing = FakeDrawing()
-        self.session.drawing = drawing
         self.session.project.save_composition_layers()
         self.session.dirty = True
         return pathfinding.PathfindingResult(

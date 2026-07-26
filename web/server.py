@@ -325,8 +325,13 @@ def _composed_svg_bytes():
 
 def _recompose_current_svg():
     composed = _composed_svg_bytes()
+    # Nothing visible means no composed page — not "keep the last one". This
+    # used to leave the previous SVG in place, so hiding every layer and then
+    # exporting or plotting quietly used the composition from before they were
+    # hidden. On a machine that moves a physical pen, that is worth a hard stop:
+    # every consumer already treats None as "nothing to draw" and says so.
+    SESSION.current_svg = composed
     if composed is not None:
-        SESSION.current_svg = composed
         SESSION.placement = {'x': 0.0, 'y': 0.0}
     SESSION.composition_dirty = False
     return composed
@@ -1492,7 +1497,6 @@ def _generate_worker(gid, params, seed, request_id=None):
             drawn = [ln for b in buckets for ln in b]
             per_pen = [{'name': pn.name, 'colour': pn.colour, 'count': len(b)}
                        for pn, b in pen_lines if b]
-        SESSION.drawing = None                       # generators output flat polylines, not a Drawing
         _set_workflow_layer(
             svg,
             gen['name'],
@@ -1622,7 +1626,6 @@ def api_version_load(vid):
                    area=SESSION.project.area.to_dict(),
                    drawing_set=SESSION.project.drawing_set.to_dict())
     if version.composition_snapshot:
-        SESSION.drawing = None
         _recompose_current_svg()
         payload['composition'] = _composition_payload()
     return jsonify(payload)
@@ -1647,50 +1650,41 @@ def api_version_thumb(vid):
 
 @routes.route('/api/export')
 def api_export():
-    if _composition_has_visible_layers():
-        # Composing/clipping a complex multi-layer page can take minutes, so
-        # report per-layer progress over the event stream and let the client
-        # cancel it via /api/export/cancel.
-        _export_stop_event.clear()
+    """Export the visible page, whole or split into one SVG per layer.
 
-        def on_progress(done, total):
-            emit('progress', phase='export', done=done, total=total)
-            if _export_stop_event.is_set():
-                raise RuntimeError('__stopped__')
-
-        try:
-            if request.args.get('split') == '1':
-                data = layer_svg_zip(_composition(), on_progress=on_progress)
-                return send_file(io.BytesIO(data),
-                                 mimetype='application/zip',
-                                 as_attachment=True,
-                                 download_name='plot_layers.zip')
-            svg = compose_visible_svg(_composition(), on_progress=on_progress)
-            return send_file(io.BytesIO(svg.encode()), mimetype='image/svg+xml',
-                             as_attachment=True, download_name='plot.svg')
-        except RuntimeError as exc:
-            if '__stopped__' in str(exc):
-                return jsonify(error='Export canceled', canceled=True), 409
-            raise
-    if SESSION.drawing is None:
-        # generator output (or uploaded SVG): export the current SVG as-is
-        _ensure_current_svg()
-        if SESSION.current_svg is not None:
-            return send_file(io.BytesIO(SESSION.current_svg), mimetype='image/svg+xml',
-                             as_attachment=True, download_name='plot.svg')
+    Composition is the only drawing model, so there is one path here. Export
+    used to fall back to the last generated Drawing when nothing was visible,
+    which meant hiding every layer and exporting handed back the hidden work —
+    and split-export produced per-pen files from that Drawing rather than the
+    per-layer files the composition path produces, so the same button returned
+    two different kinds of zip depending on invisible state.
+    """
+    if not _composition_has_visible_layers():
         return jsonify(error='Nothing to export'), 400
-    if request.args.get('split') == '1':
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
-            for i, (name, svg) in enumerate(svg_io.to_svg_layers(SESSION.drawing)):
-                safe = re.sub(r'[^A-Za-z0-9_-]+', '_', name)
-                z.writestr(f'{i:02d}_{safe}.svg', svg)
-        buf.seek(0)
-        return send_file(buf, mimetype='application/zip', as_attachment=True,
-                         download_name='plot_layers.zip')
-    svg = svg_io.to_svg(SESSION.drawing)
-    return send_file(io.BytesIO(svg.encode()), mimetype='image/svg+xml',
-                     as_attachment=True, download_name='plot.svg')
+    # Composing/clipping a complex multi-layer page can take minutes, so
+    # report per-layer progress over the event stream and let the client
+    # cancel it via /api/export/cancel.
+    _export_stop_event.clear()
+
+    def on_progress(done, total):
+        emit('progress', phase='export', done=done, total=total)
+        if _export_stop_event.is_set():
+            raise RuntimeError('__stopped__')
+
+    try:
+        if request.args.get('split') == '1':
+            data = layer_svg_zip(_composition(), on_progress=on_progress)
+            return send_file(io.BytesIO(data),
+                             mimetype='application/zip',
+                             as_attachment=True,
+                             download_name='plot_layers.zip')
+        svg = compose_visible_svg(_composition(), on_progress=on_progress)
+        return send_file(io.BytesIO(svg.encode()), mimetype='image/svg+xml',
+                         as_attachment=True, download_name='plot.svg')
+    except RuntimeError as exc:
+        if '__stopped__' in str(exc):
+            return jsonify(error='Export canceled', canceled=True), 409
+        raise
 
 
 @routes.route('/api/export/cancel', methods=['POST'])

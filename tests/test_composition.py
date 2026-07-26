@@ -360,6 +360,36 @@ class CompositionApiTest(unittest.TestCase):
         self.assertIn(a.id, body)
         self.assertNotIn(b.id, body)
 
+    def test_hiding_every_layer_leaves_nothing_to_export_or_plot(self):
+        """Hiding all layers must clear the composed page, not keep the last one.
+
+        Recomposition used to leave the previous SVG in place when nothing was
+        visible, so export handed back the composition from before the layers
+        were hidden — and /api/plot would have driven a physical pen from it.
+        """
+        layer = server.SESSION.project.composition.add_layer(LAYER_A, "A", "svg", {})
+        self.assertEqual(self.client.get("/api/export").status_code, 200)
+
+        layer.visible = False
+        server._sync_current_svg_from_composition()
+
+        response = self.client.get("/api/export")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.get_json()["error"], "Nothing to export")
+        self.assertIsNone(server._ensure_current_svg())
+        self.assertEqual(self.client.get("/api/plot/estimate").status_code, 400)
+
+    def test_split_export_of_a_hidden_page_is_refused_too(self):
+        layer = server.SESSION.project.composition.add_layer(LAYER_A, "A", "svg", {})
+        layer.visible = False
+        server._sync_current_svg_from_composition()
+
+        response = self.client.get("/api/export?split=1")
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.get_json()["error"], "Nothing to export")
+
     def test_crop_to_content_sets_crop_to_geometry_bounds(self):
         layer = server.SESSION.project.composition.add_layer(LAYER_BOX, "Box", "svg", {})
 

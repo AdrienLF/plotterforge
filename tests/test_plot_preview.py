@@ -49,12 +49,19 @@ class PlotPreviewTest(unittest.TestCase):
         server.SESSION.current_svg = SIMPLE_SVG
         server.SESSION.placement = {"x": 0.0, "y": 0.0}
         server.SESSION.project.composition = Composition()
+        # Pin the dirty flag: these fixtures inject a composed SVG behind an
+        # empty composition, which only survives a recompose if the
+        # composition is not marked stale. Left to whatever the previous
+        # test set, the fixture would come and go with test order.
+        self.old_dirty = server.SESSION.composition_dirty
+        server.SESSION.composition_dirty = False
         # No enabled pens → single-pen (synthetic) path for SIMPLE_SVG.
         server.SESSION.project.drawing_set = DrawingSet(pens=[])
         self.client = server.app.test_client()
 
     def tearDown(self):
         server.SESSION.current_svg = self.old_svg
+        server.SESSION.composition_dirty = self.old_dirty
         server.SESSION.placement = self.old_placement
         server.SESSION.project.composition = self.old_composition
         server.SESSION.project.drawing_set = self.old_ds

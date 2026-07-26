@@ -20,7 +20,6 @@ class VersionApiTest(unittest.TestCase):
     def setUp(self):
         self._orig_projects_dir = project_mod.PROJECTS_DIR
         self._orig_project = server.SESSION.project
-        self._orig_drawing = server.SESSION.drawing
         self._orig_current_svg = server.SESSION.current_svg
         self._orig_composition_dirty = server.SESSION.composition_dirty
         self._orig_placement = server.SESSION.placement
@@ -29,7 +28,6 @@ class VersionApiTest(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         project_mod.PROJECTS_DIR = Path(self._tmp.name)
         server.SESSION.project = project_mod.create_project("Versions")
-        server.SESSION.drawing = None
         server.SESSION.current_svg = None
         server.SESSION.composition_dirty = True
         server.SESSION.placement = {"x": 0.0, "y": 0.0}
@@ -38,7 +36,6 @@ class VersionApiTest(unittest.TestCase):
     def tearDown(self):
         project_mod.PROJECTS_DIR = self._orig_projects_dir
         server.SESSION.project = self._orig_project
-        server.SESSION.drawing = self._orig_drawing
         server.SESSION.current_svg = self._orig_current_svg
         server.SESSION.composition_dirty = self._orig_composition_dirty
         server.SESSION.placement = self._orig_placement
@@ -168,9 +165,7 @@ class VersionApiTest(unittest.TestCase):
             "drawing_set": server.SESSION.project.drawing_set.to_dict(),
             "composition": server.SESSION.project.composition.to_dict(include_svg=True),
         }
-        drawing = object()
         current_svg = b"<svg>current</svg>"
-        server.SESSION.drawing = drawing
         server.SESSION.current_svg = current_svg
         server.SESSION.composition_dirty = False
 
@@ -189,7 +184,6 @@ class VersionApiTest(unittest.TestCase):
             server.SESSION.project.composition.to_dict(include_svg=True),
             before["composition"],
         )
-        self.assertIs(server.SESSION.drawing, drawing)
         self.assertEqual(server.SESSION.current_svg, current_svg)
 
     def test_load_restores_saved_generator_composition_exactly(self):
@@ -202,7 +196,6 @@ class VersionApiTest(unittest.TestCase):
         server.SESSION.project.composition.layers.clear()
         server.SESSION.project.composition.selected_layer_id = None
         server.SESSION.project.save_composition_layers()
-        server.SESSION.drawing = object()
         server.SESSION.current_svg = None
         server.SESSION.composition_dirty = True
 
@@ -212,7 +205,6 @@ class VersionApiTest(unittest.TestCase):
         restored = load_response.get_json()["composition"]
         self.assertEqual(restored, saved_composition)
         self.assertEqual(server.SESSION.project.composition.to_dict(include_svg=True), saved_composition)
-        self.assertIsNone(server.SESSION.drawing)
         self.assertIn(b"M10 10 L90 70", server.SESSION.current_svg)
 
     def test_legacy_version_load_keeps_settings_only_response(self):
