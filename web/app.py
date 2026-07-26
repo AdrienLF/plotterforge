@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from flask import Blueprint, Flask
 
+from web.debug_trace import action_trace_defaults, install_action_trace
 from web.request_security import install_request_security, request_security_defaults
 
 
@@ -46,6 +47,7 @@ def create_app(
     app = Flask(__name__)
     app.config.from_mapping(
         JSON_SORT_KEYS=False,
+        **action_trace_defaults(),
         **request_security_defaults(),
     )
     if config:
@@ -54,6 +56,7 @@ def create_app(
     install_request_security(app)
     app.after_request(components.after_request)
     app.teardown_request(components.teardown_request)
+    install_action_trace(app)
     for blueprint in components.blueprints:
         app.register_blueprint(blueprint)
     return app

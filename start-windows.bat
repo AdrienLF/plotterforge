@@ -2,6 +2,20 @@
 setlocal
 cd /d "%~dp0"
 set PORT=7438
+set "DEBUG_MODE=0"
+
+if not "%~2"=="" (
+    echo Usage: start-windows.bat [--debug]
+    exit /b 2
+)
+if not "%~1"=="" (
+    if /I "%~1"=="--debug" (
+        set "DEBUG_MODE=1"
+    ) else (
+        echo Usage: start-windows.bat [--debug]
+        exit /b 2
+    )
+)
 
 set "CONDA_PREFIX="
 set "CONDA_DEFAULT_ENV="
@@ -21,6 +35,16 @@ for /f "tokens=5" %%p in ('netstat -ano 2^>nul ^| findstr ":%PORT% " ^| findstr 
 
 echo . Verifying environment...
 uv run --locked --no-sync python -m web.env_check --backend cuda || exit /b 1
+
+if "%DEBUG_MODE%"=="1" (
+    set "PLOTTER_DEBUG_ACTIONS=1"
+    set "PLOTTER_LOG_LEVEL=DEBUG"
+    set "PLOTTER_LOG_FILE=1"
+    echo.
+    echo . Debug recording enabled
+    echo     Actions: %USERPROFILE%\.plotterforge\logs\debug-actions-*.jsonl
+    echo     Server:  %USERPROFILE%\.plotterforge\logs\plotter.log
+)
 
 echo.
 echo . Starting PlotterForge (CUDA)...

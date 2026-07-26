@@ -4,6 +4,7 @@
   import { api, connectStream } from "./lib/api";
   import { plotPlayback } from "./lib/plotPlayback.svelte";
   import { isSvgFile } from "./lib/files";
+  import { startDebugTrace, type DebugState } from "./lib/debugTrace";
   import type { AlignMode } from "./lib/placement";
   import MenuBar from "./components/MenuBar.svelte";
   import StepTabs from "./components/StepTabs.svelte";
@@ -24,11 +25,42 @@
   let viewport = $state<Viewport>();
   let fileInput: HTMLInputElement;
 
+  function debugState(): DebugState {
+    return {
+      step: studio.step,
+      status: studio.status,
+      processing: studio.processing,
+      plotting: studio.plotting,
+      exporting: studio.exporting,
+      project_id: studio.currentProject?.id ?? null,
+      image_loaded: !!studio.imageUrl,
+      selected_layer_id: studio.composition.selected_layer_id,
+      layers: studio.composition.layers.map((layer) => ({
+        id: layer.id,
+        kind: layer.kind,
+        visible: layer.visible,
+        display_mode: layer.display_mode,
+        generator_id: layer.source?.generator_id,
+        pfm_id: layer.source?.pfm_id,
+        bridge: layer.source?.bridge,
+      })),
+      region_selecting: studio.regionSelecting,
+      field_painting: !!studio.fieldPaint,
+    };
+  }
+
   onMount(() => {
     let es: EventSource | null = null;
+    let stopTrace = () => {};
     let disposed = false;
-    void api.boot()
-      .then((ready) => {
+    void startDebugTrace(debugState)
+      .then(async (stop) => {
+        stopTrace = stop;
+        if (disposed) {
+          stopTrace();
+          return;
+        }
+        const ready = await api.boot();
         if (disposed || !ready) return;
         es = connectStream();
       })
@@ -43,6 +75,7 @@
       disposed = true;
       api.invalidateProjectWork();
       es?.close();
+      stopTrace();
     };
   });
 

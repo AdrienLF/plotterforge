@@ -148,6 +148,30 @@ Rerun it after pulling dependency or frontend changes.
 Open **http://localhost:7438**. The launchers are offline and side-effect-free:
 they never install, sync, build, download, or kill processes.
 
+### Debug recording
+
+When a UI problem is difficult to reproduce, start the same launcher with its
+optional debug flag:
+
+| Platform | Run |
+|---|---|
+| Windows | `start-windows.bat --debug` |
+| macOS | `./start-macos.command --debug` |
+
+Debug mode writes two files under `~/.plotterforge/logs/` (on Windows,
+`%USERPROFILE%\.plotterforge\logs\`):
+
+- `debug-actions-*.jsonl` records meaningful clicks, control changes, canvas
+  gestures, shortcuts, API outcomes/request IDs, browser errors, and compact
+  layer-state transitions in chronological JSON Lines.
+- `plotter.log` records the correlated server and worker operations.
+
+Give both files to the LLM investigating the problem. Action recording is off
+for a normal launch. It never stores request/response bodies, image or SVG
+contents, imported filenames, or text-field values; file inputs retain only
+media type, byte size, and extension. Debug traces can still reveal workflow
+structure and project/layer IDs, so review them before sharing.
+
 ### Remote access and request security
 
 The default server is local-only. It binds to `127.0.0.1`, accepts only

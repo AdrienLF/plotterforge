@@ -52,7 +52,8 @@ routes = Blueprint('routes', __name__)
 # High-frequency polling routes are suppressed to keep the log signal:noise high.
 LOG = obslog.configure()
 _LOG_SUPPRESS_PATHS = {
-    '/api/stream', '/api/plot/estimate', '/api/plot/job', '/favicon.ico',
+    '/api/stream', '/api/plot/estimate', '/api/plot/job',
+    '/api/debug/config', '/api/debug/actions', '/favicon.ico',
 }
 
 
