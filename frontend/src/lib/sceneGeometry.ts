@@ -18,6 +18,28 @@ export interface LayerSceneGeometry {
 
 const NUMBER_PATTERN = /-?\d*\.?\d+(?:e[-+]?\d+)?/gi;
 
+/**
+ * Whether a layer has a raster source that the viewport may request.
+ *
+ * Generator, imported-SVG, and Cavalry layers are vector-only. Treating a
+ * missing pathfinding style as proof of a raster source made those layers fall
+ * through to the project's retained import, even after its raster layer had
+ * been deleted.
+ */
+export function layerShowsRaster(
+  layer: Pick<
+    CompositionLayerT,
+    "kind" | "display_mode" | "pathfinding_style"
+  >,
+) {
+  if (layer.kind !== "raster" && layer.kind !== "pathfinding") return false;
+  return (
+    !layer.pathfinding_style?.enabled ||
+    layer.display_mode === "raster" ||
+    layer.display_mode === "both"
+  );
+}
+
 function formatNumber(value: number) {
   return String(Number(value.toFixed(4)));
 }
@@ -197,4 +219,3 @@ export function maskClip(layer: CompositionLayerT, pxPerMm: number): string {
     String(Number(number) * scale),
   )}")`;
 }
-

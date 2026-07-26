@@ -1,5 +1,8 @@
 import fixtures from "./fixtures/scene-geometry.json";
-import { compositionSceneGeometry } from "./sceneGeometry.js";
+import {
+  compositionSceneGeometry,
+  layerShowsRaster,
+} from "./sceneGeometry.js";
 import type { CompositionT } from "./types.js";
 
 function compare(actual: unknown, expected: unknown, path: string) {
@@ -48,6 +51,70 @@ for (const fixture of fixtures.cases) {
     fixture.composition as unknown as CompositionT,
   );
   compare(actual, fixture.expected, fixture.name);
+}
+
+const rasterEligibility = [
+  {
+    name: "imported raster",
+    layer: { kind: "raster", display_mode: "raster", pathfinding_style: {} },
+    expected: true,
+  },
+  {
+    name: "blank pathfinding layer",
+    layer: {
+      kind: "pathfinding",
+      display_mode: "pathfinding",
+      pathfinding_style: {},
+    },
+    expected: true,
+  },
+  {
+    name: "generated pathfinding-only raster layer",
+    layer: {
+      kind: "raster",
+      display_mode: "pathfinding",
+      pathfinding_style: { enabled: true },
+    },
+    expected: false,
+  },
+  {
+    name: "combined pathfinding layer",
+    layer: {
+      kind: "pathfinding",
+      display_mode: "both",
+      pathfinding_style: { enabled: true },
+    },
+    expected: true,
+  },
+  {
+    name: "generator",
+    layer: {
+      kind: "generate",
+      display_mode: "pathfinding",
+      pathfinding_style: {},
+    },
+    expected: false,
+  },
+  {
+    name: "imported SVG or Cavalry",
+    layer: {
+      kind: "svg",
+      display_mode: "pathfinding",
+      pathfinding_style: {},
+    },
+    expected: false,
+  },
+] as const;
+
+for (const testCase of rasterEligibility) {
+  const actual = layerShowsRaster(
+    testCase.layer as unknown as CompositionT["layers"][number],
+  );
+  if (actual !== testCase.expected) {
+    throw new Error(
+      `${testCase.name}: expected raster eligibility ${testCase.expected}, got ${actual}`,
+    );
+  }
 }
 
 console.log("scene geometry conformance ok");

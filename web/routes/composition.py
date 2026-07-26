@@ -441,13 +441,20 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
         if not layer:
             return jsonify(error='Unknown layer'), 404
         project = session.project
-        if layer.kind == 'raster' and layer.image_path:
+        if layer.kind == 'raster':
             # Raster layers own their image: serve it raw (uncropped); the layer
             # transform positions it in the viewport.
+            if not layer.image_path:
+                return jsonify(error='Layer image missing'), 404
             path = project.dir / layer.image_path
             if not path.exists():
                 return jsonify(error='Layer image missing'), 404
             return send_file(path)
+        if layer.kind != 'pathfinding':
+            # Vector-only layers must never inherit the retained project import.
+            # That source remains available for explicit pathfinding/region flows,
+            # but it is not a visual fallback for generator, SVG, or bridge layers.
+            return jsonify(error='Layer has no raster source'), 404
         region_id = layer.region_id or (layer.source or {}).get('region_id')
         image = (project.open_region_image(region_id) if region_id
                  else project.open_image())

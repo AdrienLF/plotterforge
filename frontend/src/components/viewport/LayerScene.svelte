@@ -2,6 +2,7 @@
   import { renderFlatNibPreview, penMatchSvg } from "../../lib/flatNib";
   import {
     effectiveBounds,
+    layerShowsRaster,
     maskClip,
     occludersForLayer,
     transformOrigin,
@@ -24,14 +25,6 @@
 
   function displayMode(layer: CompositionLayerT) {
     return layer.display_mode ?? "pathfinding";
-  }
-
-  function layerShowsRaster(layer: CompositionLayerT) {
-    return (
-      !layer.pathfinding_style?.enabled ||
-      displayMode(layer) === "raster" ||
-      displayMode(layer) === "both"
-    );
   }
 
   function layerShowsPaths(layer: CompositionLayerT) {

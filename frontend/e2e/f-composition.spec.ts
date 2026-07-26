@@ -121,6 +121,33 @@ test("deleting the last raster layer leaves an empty canvas", async ({
   expect((await request.get(`${baseURL}/api/source-image`)).ok()).toBeTruthy();
 });
 
+test("undoing raster deletion restores the raster layer and canvas", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  await freshProject(request, baseURL!, "E2E undo raster deletion");
+  await request.post(`${baseURL}/api/image`, {
+    multipart: {
+      file: {
+        name: "sample.png",
+        mimeType: "image/png",
+        buffer: readFileSync(join(ASSETS, "sample.png")),
+      },
+    },
+  });
+  await gotoApp(page);
+
+  await page.locator(".layer").locator('button[title="Delete"]').click();
+  await expect(page.locator(".layer")).toHaveCount(0);
+  await page.getByRole("button", { name: "Edit" }).click();
+  await page.getByRole("button", { name: /Undo layer change/ }).click();
+
+  await expect(page.locator(".layer")).toHaveCount(1);
+  await expect(page.locator(".layer-raster")).toBeVisible();
+  await expect(page.locator(".page .placeholder")).toHaveCount(0);
+});
+
 // F3: X/Y numeric inputs move the layer without forcing it back onto the page.
 test("F3: layer position persists beyond the page boundary", async ({ page, request, baseURL }) => {
   const id = await setupOneLayer(request, baseURL!, "E2E F3");

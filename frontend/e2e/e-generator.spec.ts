@@ -1,6 +1,7 @@
 import {
   test,
   expect,
+  ASSETS,
   DRAWING_SHAPE,
   freshProject,
   getComposition,
@@ -9,6 +10,8 @@ import {
   waitForComposition,
   waitForGeneratedLayer,
 } from "./fixtures";
+import { readFileSync } from "fs";
+import { join } from "path";
 
 // E1: "＋ Generator" button navigates to the Generate step.
 test("E1: ＋ Generator button navigates to the Generate step", async ({ page, request, baseURL }) => {
@@ -35,6 +38,47 @@ test("E2: default generator produces drawing geometry", async ({ page, request, 
   const initial = await waitForGeneratedLayer(request, baseURL!);
   expect(initial.layers[0]?.svg).toMatch(DRAWING_SHAPE);
   await expect(page.locator(".status .state")).toHaveText("Ready", { timeout: 60_000 });
+});
+
+test("deleted import cannot reappear behind a generated layer", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  await freshProject(request, baseURL!, "E2E retained raster isolation");
+  const uploaded = await request.post(`${baseURL}/api/image`, {
+    multipart: {
+      file: {
+        name: "sample.png",
+        mimeType: "image/png",
+        buffer: readFileSync(join(ASSETS, "sample.png")),
+      },
+    },
+  });
+  expect(uploaded.ok()).toBeTruthy();
+  await gotoApp(page);
+
+  await expect(page.locator(".layer-raster")).toBeVisible();
+  await page.locator(".layer").locator('button[title="Delete"]').click();
+  await expect(page.locator(".layer")).toHaveCount(0);
+  await expect(page.locator(".page .placeholder")).toHaveText(
+    "Add or import a layer to begin",
+  );
+
+  await page.getByRole("button", { name: "＋ Generator" }).click();
+  await page.getByRole("button", { name: "✦ Generate", exact: true }).click();
+  const generated = await waitForGeneratedLayer(request, baseURL!);
+  const layer = generated.layers.find((candidate) => candidate.kind === "generate");
+  expect(layer).toBeTruthy();
+
+  await expect(page.locator(".layer-paths")).toBeVisible();
+  await expect(page.locator(".layer-raster")).toHaveCount(0);
+  const fallback = await request.get(
+    `${baseURL}/api/composition/layers/${layer!.id}/raster`,
+  );
+  expect(fallback.status()).toBe(404);
+  expect((await fallback.json()).error).toBe("Layer has no raster source");
+  expect((await request.get(`${baseURL}/api/source-image`)).ok()).toBeTruthy();
 });
 
 // E3: Auto redraws an existing generate layer; disabling it requires an explicit Generate.

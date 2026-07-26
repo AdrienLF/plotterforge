@@ -111,6 +111,49 @@ class ImageApiTest(unittest.TestCase):
                      if l["id"] == layer_id)
         self.assertAlmostEqual(layer["rotation"], 45.0)
 
+    def test_retained_source_is_only_served_to_raster_backed_layers(self):
+        payload = self._upload().get_json()
+        composition = server.SESSION.project.composition
+        self.assertTrue(composition.delete_layer(payload["layer_id"]))
+        svg = (
+            '<svg xmlns="http://www.w3.org/2000/svg" width="10mm" '
+            'height="10mm"><circle cx="5" cy="5" r="4"/></svg>'
+        )
+
+        for kind, source in (
+            ("generate", {"generator_id": "spokes_and_circles"}),
+            ("svg", {}),
+            ("svg", {"bridge": "cavalry"}),
+        ):
+            with self.subTest(kind=kind, source=source):
+                layer = composition.add_layer(svg, kind, kind, source)
+                response = self.client.get(
+                    f"/api/composition/layers/{layer.id}/raster"
+                )
+                self.assertEqual(response.status_code, 404)
+                self.assertEqual(
+                    response.get_json()["error"], "Layer has no raster source"
+                )
+
+        pathfinding = composition.add_layer(
+            svg, "Pathfinding", "pathfinding", {}
+        )
+        response = self.client.get(
+            f"/api/composition/layers/{pathfinding.id}/raster"
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.mimetype, "image/png")
+        response.close()
+
+        broken_raster = composition.add_raster_layer(
+            "Missing raster", 10, 10, {}
+        )
+        response = self.client.get(
+            f"/api/composition/layers/{broken_raster.id}/raster"
+        )
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.get_json()["error"], "Layer image missing")
+
 
 if __name__ == "__main__":
     unittest.main()
