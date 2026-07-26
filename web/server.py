@@ -1,7 +1,6 @@
 import os, json, threading, queue, time, tempfile, re, io, zipfile, math, base64, uuid, pickle, hashlib, logging, shutil
 import contextlib, itertools
 from pathlib import Path
-from xml.etree import ElementTree as ET
 
 import serial
 from flask import (
@@ -11,13 +10,14 @@ from flask import (
 
 from web.app import AppComponents, create_app
 from web import obslog
-from web.obslog import WideEvent
+from web.obslog import WideEvent, params_summary
 from web.routes.composition import (
     CompositionRouteDeps, create_composition_routes,
 )
 from web.routes.machine import MachineRouteDeps, create_machine_routes
 from web.routes.plotting import PlotRouteDeps, create_plot_routes
 from web.routes.projects import ProjectRouteDeps, create_project_routes
+from web.services import pathfinding
 from web.session import SESSION
 
 from integrations.sam2 import LocalSam2Adapter
@@ -46,8 +46,7 @@ from engine.tessellation_library import (
 from engine.generate import GENERATORS, get_generator, list_generators
 from engine.genframe import apply_framework
 from engine.composition import (
-    Composition, compose_visible_svg, layer_svg_zip, normalize_svg_to_page,
-    parse_svg_size_mm, replace_selected_layer,
+    compose_visible_svg, layer_svg_zip, replace_selected_layer,
 )
 from engine.geometry import clip_polyline_polygon
 from engine.layer_clip import iter_drawables_with_clips, prune_clip_levels
@@ -90,16 +89,6 @@ def _wide_event_teardown(exc):
     if exc is not None and wide is not None and not wide._emitted:
         wide.set(method=request.method, path=request.path, status=500)
         wide.emit('error', level=logging.ERROR, error=str(exc))
-
-
-def _params_summary(params, limit=120):
-    """Compact `k=v,k=v` of scalar params — enough to reproduce a run, not the world."""
-    if not isinstance(params, dict):
-        return '-'
-    parts = [f'{k}={v}' for k, v in sorted(params.items())
-             if isinstance(v, (int, float, str, bool))]
-    s = ','.join(parts)
-    return s[:limit] if s else '-'
 
 
 # ── Settings ──────────────────────────────────────────────────────────────────
@@ -396,82 +385,6 @@ def _set_workflow_layer(svg, name, kind, source):
 def _composition_payload(project=None):
     project = project if project is not None else SESSION.project
     return project.composition.to_dict(include_svg=True)
-
-def _normalize_display_mode(value):
-    mode = str(value or 'pathfinding')
-    if mode not in {'raster', 'pathfinding', 'both'}:
-        raise ValueError(f'Unknown display mode: {mode!r}')
-    return mode
-
-def _normalize_pathfinding_style(value=None):
-    data = dict(value or {})
-    status = data.get('status') or 'stale'
-    if status not in {'clean', 'stale', 'generating', 'error'}:
-        status = 'stale'
-    return {
-        'enabled': bool(data.get('enabled', True)),
-        'pfm_id': str(data.get('pfm_id') or SESSION.project.pfm_id),
-        'params': dict(data.get('params') or {}),
-        'status': status,
-        'error': str(data.get('error') or ''),
-        'cache': dict(data.get('cache') or {}),
-    }
-
-def _mark_layer_style_stale(layer):
-    style = _normalize_pathfinding_style(layer.pathfinding_style)
-    if style.get('status') == 'clean':
-        style['status'] = 'stale'
-    layer.pathfinding_style = style
-
-def _mask_outline_path(mask, layer_w, layer_h):
-    """Largest contour of a region mask as a `path` mask in layer-local mm, so
-    occlusion follows the region's real outline instead of its bounding box."""
-    import cv2
-    import numpy as np
-
-    arr = np.asarray(mask)
-    mh, mw = arr.shape[:2]
-    if not mw or not mh:
-        return None
-    contours, _ = cv2.findContours((arr > 127).astype(np.uint8),
-                                   cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    if not contours:
-        return None
-    c = max(contours, key=cv2.contourArea)
-    c = cv2.approxPolyDP(c, 0.0015 * cv2.arcLength(c, True), True)
-    if len(c) < 3:
-        return None
-    sx, sy = layer_w / mw, layer_h / mh
-    pts = [(round(float(p[0][0]) * sx, 3), round(float(p[0][1]) * sy, 3)) for p in c]
-    d = 'M' + ' L'.join(f'{x},{y}' for x, y in pts) + ' Z'
-    return {'type': 'path', 'd': d}
-
-
-def _region_occlusion_mask(region, layer, project=None):
-    project = project if project is not None else SESSION.project
-    image = project.open_image()
-    if image is None:
-        return None
-    image_w, image_h = image.size
-    if not image_w or not image_h or not layer.width or not layer.height:
-        return None
-    mask = project.open_region_mask(region.id)
-    if mask is not None:
-        outline = _mask_outline_path(mask, layer.width, layer.height)
-        if outline:
-            return outline
-    bbox = dict(getattr(region, 'bbox_px', None) or {})
-    if not bbox and mask is not None:
-        bbox = mask_bbox(mask) or {}
-    if not bbox:
-        return None
-    return {
-        'type': 'rect',
-        'x': round(float(bbox.get('x', 0) or 0) / image_w * layer.width, 4),
-        'y': round(float(bbox.get('y', 0) or 0) / image_h * layer.height, 4),
-        'width': round(float(bbox.get('width', 0) or 0) / image_w * layer.width, 4),
-        'height': round(float(bbox.get('height', 0) or 0) / image_h * layer.height, 4),
-    }
 
 def _regions_payload():
     return {
@@ -950,187 +863,6 @@ def _push_undo(label):
     except Exception:   # snapshots are best-effort; never block the operation
         pass
 
-def _layer_drawing_area(layer, project=None):
-    """A synthetic DrawingArea matching a raster layer's own content size, so a
-    PFM generates in layer-local mm: strokes then move/scale/rotate with the
-    image via the layer transform, and the source is never cropped. Dividing
-    the pen width by the layer scale keeps stroke density correct on the page
-    after the transform is applied."""
-    base = (project if project is not None else SESSION.project).area
-    w = max(1.0, float(layer.width or 1.0))
-    h = max(1.0, float(layer.height or 1.0))
-    s = max(0.01, float(layer.scale or 1.0))
-    return DrawingArea(
-        units='mm', width=w, height=h,
-        orientation='landscape' if w > h else 'portrait',
-        scaling_mode='stretch',  # layer w/h keep the image aspect: identity fit
-        rescale_to_pen_width=base.rescale_to_pen_width,
-        rescale_mode=base.rescale_mode,
-        pen_width_mm=max(0.05, base.pen_width_mm) / s,
-        canvas_colour=base.canvas_colour,
-        background_colour=base.background_colour,
-        clipping=base.clipping,
-    )
-
-
-def _generate_pathfinding_for_layer(layer, data, wide=None, project=None):
-    """Run a PFM for one composition layer.
-
-    ``project`` is captured once by the caller and used throughout instead of
-    re-reading the ``SESSION.project`` global. This function can run for minutes, and
-    it previously re-read the global a dozen times: a project switch part way
-    through meant it finished against a layer from the old project while
-    reading settings from, and saving into, the new one.
-    """
-    project = project if project is not None else SESSION.project
-    is_raster_layer = layer.kind == 'raster' and bool(layer.image_path)
-    if not is_raster_layer and (
-            project.image_path is None or not project.image_path.exists()):
-        return None, ('No image loaded', 400)
-    style = _normalize_pathfinding_style(layer.pathfinding_style)
-    pfm_id = data.get('pfm_id') or style.get('pfm_id') or project.pfm_id
-    if pfm_id not in REGISTRY:
-        return None, ('Unknown PFM', 400)
-    # When the request carries a region_id key (the UI always does), honour it
-    # verbatim — including an explicit null meaning "whole image". Only fall back
-    # to the layer's stored region when the key is absent, so switching a layer
-    # back to the whole image actually takes effect instead of re-using the old
-    # region from layer.source.
-    if 'region_id' in data:
-        region_id = data.get('region_id') or None
-    else:
-        region_id = layer.region_id or (layer.source or {}).get('region_id')
-    if is_raster_layer:
-        region_id = None  # regions are masks on the project source image
-    region = project.get_region(region_id) if region_id else None
-    if region_id and region is None:
-        return None, (f'Unknown region {region_id!r}', 404)
-    _area_from(data.get('area'), project=project)
-    _drawing_set_from(data.get('drawing_set'), project=project)
-    pfm = get_pfm(pfm_id)
-    raw_params = data.get('params') or style.get('params') or {}
-    params = validate(pfm.params, raw_params)
-    # Field bindings are a non-scalar sidecar that validate() strips; re-attach
-    # the normalized copy so they persist and round-trip to the UI.
-    field_bindings = fields.normalize_bindings(
-        (raw_params or {}).get('field_bindings'), pfm.params)
-    if field_bindings:
-        params['field_bindings'] = field_bindings
-    seed = int(data.get('seed', params.get('seed', 0)) or 0)
-    if wide is not None:
-        wide.set(pfm_id=pfm_id, region_id=region_id or '-', seed=seed,
-                 params=_params_summary(params), backend=accel.backend_name())
-    # No region -> the effect runs on the whole layer image.
-    if is_raster_layer:
-        img = project.open_layer_image(layer)
-        gen_area = _layer_drawing_area(layer, project)
-    else:
-        img = project.open_region_image(region_id) if region else project.open_image()
-        gen_area = project.area
-    if img is None:
-        return None, ('No image available', 404)
-    draft = bool(data.get('draft'))
-    if layer.svg and not draft:
-        _push_undo(f'regenerate “{layer.name}”')
-    layer.pathfinding_style = {
-        **style,
-        'enabled': bool(data.get('enabled', style.get('enabled', True))),
-        'pfm_id': pfm_id,
-        'params': params,
-        'status': 'generating',
-        'error': '',
-    }
-    on_progress = wide.wrap_progress() if wide is not None else None
-    drawing = pfm.run(img, gen_area, project.drawing_set, params, seed=seed,
-                      on_progress=on_progress, paint_loader=project.open_field_mask,
-                      draft=draft)
-    if wide is not None:
-        try:  # logging is best-effort — never let metric extraction break generation
-            wide.set(shapes=drawing.total(),
-                     length_mm=round(svg_io.estimate_path_length_mm(drawing)))
-        except Exception:
-            pass
-    svg = svg_io.to_svg(drawing)
-    layer.svg = svg
-    if is_raster_layer:
-        # The strokes live in layer-local mm: the layer keeps its raster
-        # identity, size and transform, and the svg rides along with them.
-        if not data.get('display_mode') and layer.display_mode == 'raster':
-            layer.display_mode = 'both'
-        else:
-            layer.display_mode = _normalize_display_mode(
-                data.get('display_mode') or layer.display_mode)
-        layer.source = {
-            **layer.source,
-            'pfm_id': pfm_id,
-            'params': params,
-            'drawing_set': project.drawing_set.to_dict(),
-        }
-    else:
-        layer.width, layer.height = parse_svg_size_mm(svg)
-        layer.kind = 'pathfinding'
-        layer.region_id = region.id if region else None
-        layer.display_mode = _normalize_display_mode(data.get('display_mode') or layer.display_mode)
-        layer.source = {
-            'pfm_id': pfm_id,
-            'params': params,
-            'area': project.area.to_dict(),
-            'drawing_set': project.drawing_set.to_dict(),
-            'region_id': region.id if region else None,
-            'region_name': region.name if region else None,
-        }
-    # With a region, occlude only its bounding box; otherwise the layer occludes
-    # everything beneath its full footprint.
-    layer.occlusion_mask = (
-        _region_occlusion_mask(region, layer, project=project) if region
-        else {'type': 'rect', 'x': 0.0, 'y': 0.0,
-              'width': round(layer.width, 4), 'height': round(layer.height, 4)}
-    )
-    layer.pathfinding_style = {
-        'enabled': bool(data.get('enabled', style.get('enabled', True))),
-        'pfm_id': pfm_id,
-        'params': params,
-        # A draft render is a low-res sketch: keep the style 'stale' so the
-        # badge honestly says Apply is still needed for final quality.
-        'status': 'stale' if draft else 'clean',
-        'error': '',
-        'cache': {
-            'generated_at': time.time(),
-            'svg_path': layer.svg_path,
-            'region_id': region.id if region else None,
-            'draft': draft,
-        },
-    }
-    return drawing, None
-
-# ── Composition ─────────────────────────────────────────────────────────────
-# Wired here rather than beside the other blueprints because it closes over
-# _generate_pathfinding_for_layer, which is defined just above and moves out of
-# this module next.
-
-composition_routes = create_composition_routes(
-    CompositionRouteDeps(
-        session=SESSION,
-        composition_payload=_composition_payload,
-        mark_composition_dirty=_sync_current_svg_from_composition,
-        replace_selected_layer=_replace_selected_composition_layer,
-        push_undo=_push_undo,
-        emit=emit,
-        normalize_display_mode=_normalize_display_mode,
-        normalize_pathfinding_style=_normalize_pathfinding_style,
-        mark_style_stale=_mark_layer_style_stale,
-        region_occlusion_mask=_region_occlusion_mask,
-        # Resolved through this module at request time, like open_serial above:
-        # the generate run is what tests stub out, and it is the piece moving to
-        # its own service next.
-        generate_pathfinding=lambda *args, **kwargs:
-            _generate_pathfinding_for_layer(*args, **kwargs),
-        track_operation=track_operation,
-        operation_project_changed=operation_project_changed,
-        save_layers_if_current=_save_layers_if_current,
-    )
-)
-
 machine_routes = create_machine_routes(
     MachineRouteDeps(
         settings=cfg,
@@ -1169,6 +901,33 @@ def _drawing_set_from(data, project=None):
     if data:
         project.drawing_set = DrawingSet.from_dict(data)
     return project.drawing_set
+
+
+# ── Composition ─────────────────────────────────────────────────────────────
+# Wired below _area_from/_drawing_set_from because the path-finding service
+# borrows them: a generate request may carry drawing-area or pen-set overrides
+# that have to land on the project before the PFM runs.
+
+_pathfinding_deps = pathfinding.PathfindingDeps(
+    track_operation=track_operation,
+    push_undo=_push_undo,
+    apply_area=_area_from,
+    apply_drawing_set=_drawing_set_from,
+)
+
+composition_routes = create_composition_routes(
+    CompositionRouteDeps(
+        session=SESSION,
+        composition_payload=_composition_payload,
+        mark_composition_dirty=_sync_current_svg_from_composition,
+        replace_selected_layer=_replace_selected_composition_layer,
+        push_undo=_push_undo,
+        emit=emit,
+        generate_pathfinding=lambda layer_id, data, wide=None:
+            pathfinding.generate_layer_pathfinding(
+                SESSION, layer_id, data, _pathfinding_deps, wide=wide),
+    )
+)
 
 def _normalize_image_orientation(data: bytes):
     """Bake a photo's EXIF orientation into the pixels.
@@ -1682,7 +1441,7 @@ def api_pfm_schema(pfm_id):
 
 def _generate_worker(gid, params, seed, request_id=None):
     ev = WideEvent('worker.generate', request_id)
-    ev.set(gid=gid, seed=seed, params=_params_summary(params), backend='generator')
+    ev.set(gid=gid, seed=seed, params=params_summary(params), backend='generator')
     try:
         emit('proc', state='running', pfm=gid)
         gen = get_generator(gid)

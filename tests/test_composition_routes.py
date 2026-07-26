@@ -11,7 +11,6 @@ The one test that does use the real application is the project-transition guard
 during a generate, because that races the real operation registry.
 """
 
-import contextlib
 import io
 import threading
 import unittest
@@ -23,6 +22,7 @@ from web.routes.composition import (
     CompositionRouteDeps,
     create_composition_routes,
 )
+from web.services import pathfinding
 
 LAYER_A = """<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" viewBox="0 0 210 297">
   <path d="M0 0 L10 0"/>
@@ -33,6 +33,7 @@ class FakeProject:
     def __init__(self):
         self.id = "blueprint-test"
         self.composition = Composition()
+        self.pfm_id = "voronoi_stippling"
         self.saves = 0
         self.regions = {}
 
@@ -70,7 +71,7 @@ class BlueprintHarness:
         self.emitted = []
         self.undo_labels = []
         self.generate_calls = []
-        self.generate = generate or (lambda *a, **k: (FakeDrawing(), None))
+        self.generate = generate or self._default_generate
 
         deps = CompositionRouteDeps(
             session=self.session,
@@ -81,17 +82,7 @@ class BlueprintHarness:
             replace_selected_layer=self._replace_selected,
             push_undo=self.undo_labels.append,
             emit=lambda t, **kw: self.emitted.append((t, kw)),
-            normalize_display_mode=self._normalize_display_mode,
-            normalize_pathfinding_style=lambda value=None: dict(value or {}),
-            mark_style_stale=lambda layer: None,
-            region_occlusion_mask=lambda region, layer, project=None: {
-                "type": "rect", "x": 0.0, "y": 0.0, "width": 1.0, "height": 1.0,
-            },
             generate_pathfinding=self._generate,
-            track_operation=self._track_operation,
-            operation_project_changed=lambda project: (
-                project is not self.session.project),
-            save_layers_if_current=self._save_if_current,
         )
         app = Flask(__name__)
         # The generate route correlates its worker event to the request. The
@@ -107,26 +98,22 @@ class BlueprintHarness:
     def _replace_selected(self, svg, name, kind, source):
         return self.session.project.composition.add_layer(svg, name, kind, source)
 
-    @staticmethod
-    def _normalize_display_mode(value):
-        mode = str(value or "pathfinding")
-        if mode not in {"raster", "pathfinding", "both"}:
-            raise ValueError(f"Unknown display mode: {mode!r}")
-        return mode
+    def _default_generate(self, layer_id, data, wide=None):
+        """Stand in for the service's success path, persistence included."""
+        layer = next((l for l in self.session.project.composition.layers
+                      if l.id == layer_id), None)
+        if layer is None:
+            raise pathfinding.UnknownLayer("Unknown layer")
+        drawing = FakeDrawing()
+        self.session.drawing = drawing
+        self.session.project.save_composition_layers()
+        self.session.dirty = True
+        return pathfinding.PathfindingResult(
+            drawing=drawing, layer=layer, project=self.session.project)
 
-    def _generate(self, layer, data, wide=None, project=None):
-        self.generate_calls.append((layer, data, project))
-        return self.generate(layer, data, wide=wide, project=project)
-
-    @contextlib.contextmanager
-    def _track_operation(self):
-        yield self.session.project
-
-    def _save_if_current(self, project):
-        if project is not self.session.project:
-            return False
-        project.save_composition_layers()
-        return True
+    def _generate(self, layer_id, data, wide=None):
+        self.generate_calls.append((layer_id, data))
+        return self.generate(layer_id, data, wide=wide)
 
     # -- helpers --------------------------------------------------------------
     def add_layer(self, name="Layer", kind="svg"):
@@ -455,10 +442,13 @@ class CavalrySessionRouteTest(unittest.TestCase):
 
 
 class PathfindingGenerateRouteTest(unittest.TestCase):
-    """HTTP translation of the generate operation: the route owns status codes,
-    the service owns the run."""
+    """HTTP translation of the path-finding service.
 
-    def test_success_commits_and_reports_stats(self):
+    The service raises; the route decides what each failure looks like over the
+    wire. Nothing here runs a PFM — see test_pathfinding_service for that.
+    """
+
+    def test_success_reports_stats_from_the_captured_project(self):
         h = BlueprintHarness()
         layer = h.add_layer()
         h.settle()
@@ -472,65 +462,67 @@ class PathfindingGenerateRouteTest(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertEqual(payload["stats"]["total"], 7)
         self.assertEqual(payload["stats"]["per_pen"], [])
-        self.assertEqual(h.session.project.saves, 1)
-        self.assertTrue(h.session.dirty)
-        self.assertIsInstance(h.session.drawing, FakeDrawing)
-        _, data, project = h.generate_calls[0]
+        self.assertEqual([l["id"] for l in payload["composition"]["layers"]],
+                         [layer.id])
+        called_id, data = h.generate_calls[0]
+        self.assertEqual(called_id, layer.id)
         self.assertEqual(data["pfm_id"], "voronoi_stippling")
-        self.assertIs(project, h.session.project,
-                      "the run is bound to the project captured at entry")
 
-    def test_domain_error_keeps_its_status_and_returns_the_composition(self):
-        h = BlueprintHarness(
-            generate=lambda *a, **k: (None, ("Unknown region 'r1'", 404)))
-        layer = h.add_layer()
-        h.settle()
+    def test_each_service_failure_keeps_its_own_status(self):
+        cases = [
+            (pathfinding.UnknownLayer, 404),
+            (pathfinding.NoSourceImage, 400),
+            (pathfinding.UnknownPfm, 400),
+            (pathfinding.UnknownRegion, 404),
+            (pathfinding.SourceImageUnavailable, 404),
+            (pathfinding.ProjectChanged, 409),
+            (pathfinding.GenerationFailed, 500),
+        ]
+        for error, status in cases:
+            with self.subTest(error=error.__name__):
+                h = BlueprintHarness()
+                layer = h.add_layer()
+                h.generate = lambda *a, project=h.session.project, **k: (
+                    _raise(error("boom", project)))
 
-        response = h.client.post(
-            f"/api/composition/layers/{layer.id}/pathfinding/generate", json={})
+                response = h.client.post(
+                    f"/api/composition/layers/{layer.id}/pathfinding/generate",
+                    json={})
 
-        self.assertEqual(response.status_code, 404)
-        payload = response.get_json()
-        self.assertEqual(payload["error"], "Unknown region 'r1'")
-        self.assertEqual(len(payload["composition"]["layers"]), 1,
-                         "a failed run must not drop the existing artwork")
-        self.assertEqual(layer.pathfinding_style["status"], "error")
-        self.assertEqual(h.session.project.saves, 1,
-                         "the error state is persisted so the badge survives a reload")
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(response.get_json()["error"], "boom")
 
-    def test_an_exception_becomes_a_500_with_a_non_empty_message(self):
-        def boom(*args, **kwargs):
-            raise ValueError()   # stringifies to ""
-
-        h = BlueprintHarness(generate=boom)
-        layer = h.add_layer()
-
-        response = h.client.post(
-            f"/api/composition/layers/{layer.id}/pathfinding/generate", json={})
-
-        self.assertEqual(response.status_code, 500)
-        self.assertEqual(response.get_json()["error"],
-                         "ValueError during path finding")
-        self.assertEqual(layer.pathfinding_style["error"],
-                         "ValueError during path finding")
-
-    def test_a_project_switch_mid_run_discards_the_result(self):
+    def test_a_failure_still_returns_the_composition_it_ran_against(self):
         h = BlueprintHarness()
         layer = h.add_layer()
+        ran_against = h.session.project
+        h.generate = lambda *a, **k: _raise(
+            pathfinding.UnknownRegion("Unknown region 'r1'", ran_against))
+        # The user switched away while the run was failing.
+        h.session.project = FakeProject()
 
-        def switch_then_finish(*args, **kwargs):
-            h.session.project = FakeProject()   # the guard let one slip through
-            return FakeDrawing(), None
-
-        h.generate = switch_then_finish
         response = h.client.post(
             f"/api/composition/layers/{layer.id}/pathfinding/generate", json={})
 
-        self.assertEqual(response.status_code, 409)
-        self.assertIn("Project changed", response.get_json()["error"])
-        self.assertEqual(h.session.project.saves, 0,
-                         "the old project's layer must not be written into the new one")
-        self.assertIsNone(h.session.drawing)
+        payload = response.get_json()
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual([l["id"] for l in payload["composition"]["layers"]],
+                         [layer.id],
+                         "the answer describes the project the request was about")
+
+    def test_an_unknown_layer_answers_without_a_composition(self):
+        h = BlueprintHarness()
+        h.generate = lambda *a, **k: _raise(pathfinding.UnknownLayer("Unknown layer"))
+
+        response = h.client.post(
+            "/api/composition/layers/nope/pathfinding/generate", json={})
+
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(response.get_json(), {"error": "Unknown layer"})
+
+
+def _raise(exc):
+    raise exc
 
 
 class GenerateBlocksProjectTransitionTest(unittest.TestCase):
@@ -539,16 +531,18 @@ class GenerateBlocksProjectTransitionTest(unittest.TestCase):
 
     def setUp(self):
         from web import server
+        from web.services import pathfinding as service
 
         self.server = server
+        self.service = service
         self.client = server.app.test_client()
-        self.original_generate = server._generate_pathfinding_for_layer
+        self.original_run = service._run
         self.entered = threading.Event()
         self.release = threading.Event()
 
     def tearDown(self):
         self.release.set()
-        self.server._generate_pathfinding_for_layer = self.original_generate
+        self.service._run = self.original_run
         with self.server._operations_lock:
             self.server._operations.clear()
 
@@ -557,12 +551,12 @@ class GenerateBlocksProjectTransitionTest(unittest.TestCase):
         layer = server.SESSION.project.composition.add_layer(
             LAYER_A, "Generating", "pathfinding", {})
 
-        def blocking_generate(layer, data, wide=None, project=None):
+        def blocking_run(session, project, layer, data, deps, wide):
             self.entered.set()
             self.release.wait(timeout=5)
-            return None, ("cancelled", 400)
+            raise self.service.UnknownPfm("cancelled")
 
-        server._generate_pathfinding_for_layer = blocking_generate
+        self.service._run = blocking_run
         worker = threading.Thread(
             target=lambda: self.client.post(
                 f"/api/composition/layers/{layer.id}/pathfinding/generate",

@@ -27,7 +27,9 @@ from engine import accel, svg_io
 from engine.composition import (
     Composition, normalize_svg_to_page, parse_svg_size_mm,
 )
+from web import layers
 from web.obslog import WideEvent
+from web.services import pathfinding
 
 
 @dataclass(frozen=True)
@@ -41,18 +43,23 @@ class CompositionRouteDeps:
     push_undo: Callable[[str], None]
     emit: Callable[..., None]
 
-    # Layer-field normalisation. Kept in web.server because the path-finding
-    # generator — extracted in its own step — shares all four.
-    normalize_display_mode: Callable[[Any], str]
-    normalize_pathfinding_style: Callable[..., dict]
-    mark_style_stale: Callable[[Any], None]
-    region_occlusion_mask: Callable[..., dict | None]
+    # Runs the whole path-finding operation — project capture, PFM, persistence —
+    # and returns a PathfindingResult or raises a PathfindingError.
+    generate_pathfinding: Callable[..., Any]
 
-    # The synchronous path-finding operation and its project-transition guard.
-    generate_pathfinding: Callable[..., tuple]
-    track_operation: Callable[[], Any]
-    operation_project_changed: Callable[[Any], bool]
-    save_layers_if_current: Callable[[Any], bool]
+
+# How each failure of the path-finding service reads over HTTP. The service
+# knows nothing about status codes; this table is the only place that mapping
+# exists.
+_GENERATE_STATUS = {
+    pathfinding.UnknownLayer: 404,
+    pathfinding.NoSourceImage: 400,
+    pathfinding.UnknownPfm: 400,
+    pathfinding.UnknownRegion: 404,
+    pathfinding.SourceImageUnavailable: 404,
+    pathfinding.ProjectChanged: 409,
+    pathfinding.GenerationFailed: 500,
+}
 
 
 # ── Cavalry live bridge ─────────────────────────────────────────────────────────
@@ -288,11 +295,13 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
             layer.region_id = region_id
             region = session.project.get_region(region_id)
             layer.occlusion_mask = (
-                deps.region_occlusion_mask(region, layer) if region else None)
-            deps.mark_style_stale(layer)
+                layers.region_occlusion_mask(session.project, region, layer)
+                if region else None)
+            layers.mark_style_stale(layer, session.project.pfm_id)
         if 'display_mode' in data:
             try:
-                layer.display_mode = deps.normalize_display_mode(data.get('display_mode'))
+                layer.display_mode = layers.normalize_display_mode(
+                    data.get('display_mode'))
             except ValueError as exc:
                 return jsonify(error=str(exc)), 400
         if 'occlude_below' in data:
@@ -302,10 +311,12 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
         if 'occlusion_mask' in data:
             layer.occlusion_mask = _validate_mask(data['occlusion_mask'])
         if 'pathfinding_style' in data:
+            default_pfm_id = session.project.pfm_id
             before = json.dumps(layer.pathfinding_style or {}, sort_keys=True)
-            style = deps.normalize_pathfinding_style(layer.pathfinding_style)
+            style = layers.normalize_pathfinding_style(
+                layer.pathfinding_style, default_pfm_id)
             style.update(dict(data.get('pathfinding_style') or {}))
-            style = deps.normalize_pathfinding_style(style)
+            style = layers.normalize_pathfinding_style(style, default_pfm_id)
             after = json.dumps(style, sort_keys=True)
             if after != before and 'status' not in (data.get('pathfinding_style') or {}):
                 style['status'] = 'stale'
@@ -450,20 +461,6 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
         buf.seek(0)
         return send_file(buf, mimetype='image/png')
 
-    def _fail_layer_style(layer, project, message):
-        """Record why generation failed, keeping the layer's last good SVG.
-
-        A missing custom PFM prevents regeneration, but it must not destroy
-        artwork already cached in the project. Persist only the error state so
-        the UI can explain why Apply failed while continuing to preview/export
-        the existing layer.
-        """
-        style = deps.normalize_pathfinding_style(layer.pathfinding_style)
-        style['status'] = 'error'
-        style['error'] = message
-        layer.pathfinding_style = style
-        deps.save_layers_if_current(project)
-
     def _generation_stats(drawing):
         """Per-run shape totals and per-pen counts driving the Pens panel usage %
         and the status bar. Best-effort: stats must never fail a good render."""
@@ -490,65 +487,34 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
     @routes.route('/api/composition/layers/<layer_id>/pathfinding/generate',
                   methods=['POST'])
     def api_composition_layer_pathfinding_generate(layer_id):
+        """HTTP wrapper around the path-finding service.
+
+        The service owns the run and everything it persists; this decides what
+        each outcome looks like over the wire. Both branches build the response
+        from the project the service reports back, never from the session — that
+        is what keeps a request answered in terms of the project it was made
+        about, even if the user switched in the meantime.
+        """
         data = request.json or {}
         w = WideEvent('worker.pathfinding', g.request_id)
         w.set(layer_id=layer_id)
-        # Registering the operation makes this run visible to the project
-        # transition guard, which previously only saw background threads and so
-        # happily switched projects out from under a multi-minute generate.
-        with deps.track_operation() as project:
-            # Resolve the layer only after capturing and registering the project.
-            # Looking it up first left a small but real window where the layer came
-            # from the old project and track_operation captured the new one.
-            layer = next(
-                (item for item in project.composition.layers if item.id == layer_id),
-                None,
-            )
-            if layer is None:
-                return jsonify(error='Unknown layer'), 404
-            try:
-                drawing, error = deps.generate_pathfinding(
-                    layer, data, wide=w, project=project)
-            except Exception as exc:
-                # Never surface a blank error — some exceptions stringify to "".
-                message = str(exc) or f'{type(exc).__name__} during path finding'
-                _fail_layer_style(layer, project, message)
-                w.emit('error', level=logging.ERROR, error=message)
-                return jsonify(
-                    error=message,
-                    composition=deps.composition_payload(project),
-                ), 500
-            if error:
-                message, status = error
-                _fail_layer_style(layer, project, message)
-                w.emit('error', level=logging.WARNING, error=message)
-                return jsonify(
-                    error=message,
-                    composition=deps.composition_payload(project),
-                ), status
-            if deps.operation_project_changed(project):
-                # The guard should have refused the switch, but if one slipped
-                # through, discard rather than write this layer into another
-                # project's directory.
-                w.emit('error', level=logging.WARNING,
-                       error='project changed mid-generate')
-                return jsonify(error='Project changed while generating; result discarded',
-                               composition=deps.composition_payload(project)), 409
-            session.drawing = drawing
-            # Save the captured project explicitly rather than through commit():
-            # the guard above just proved it is still the open one, and naming it
-            # keeps the write bound to the project this run started under.
-            project.save_composition_layers()
-            deps.mark_composition_dirty()
-
-            # Keep response construction inside the operation too, so it cannot
-            # accidentally return the next project's composition after releasing
-            # the transition guard.
-            stats = _generation_stats(drawing)
-            w.emit('success')
-            payload = {'ok': True, 'composition': deps.composition_payload(project)}
-            if stats is not None:
-                payload['stats'] = stats
-            return jsonify(**payload)
+        try:
+            result = deps.generate_pathfinding(layer_id, data, wide=w)
+        except pathfinding.PathfindingError as exc:
+            status = _GENERATE_STATUS.get(type(exc), 500)
+            w.emit('error',
+                   level=logging.ERROR if status >= 500 else logging.WARNING,
+                   error=str(exc))
+            body = {'error': str(exc)}
+            if exc.project is not None:
+                body['composition'] = deps.composition_payload(exc.project)
+            return jsonify(**body), status
+        w.emit('success')
+        payload = {'ok': True,
+                   'composition': deps.composition_payload(result.project)}
+        stats = _generation_stats(result.drawing)
+        if stats is not None:
+            payload['stats'] = stats
+        return jsonify(**payload)
 
     return routes

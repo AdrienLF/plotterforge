@@ -106,6 +106,16 @@ def new_request_id() -> str:
     return "req_" + uuid.uuid4().hex[:8]
 
 
+def params_summary(params, limit: int = 120) -> str:
+    """Compact `k=v,k=v` of scalar params — enough to reproduce a run, not the world."""
+    if not isinstance(params, dict):
+        return "-"
+    parts = [f"{k}={v}" for k, v in sorted(params.items())
+             if isinstance(v, (int, float, str, bool))]
+    s = ",".join(parts)
+    return s[:limit] if s else "-"
+
+
 class WideEvent:
     """Accumulates fields over an operation, then emits one canonical line.
 

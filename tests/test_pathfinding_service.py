@@ -1,0 +1,325 @@
+"""The path-finding operation, driven without Flask.
+
+This file deliberately never imports web.server or builds a test client. A
+generate is the app's longest-running piece of work and the one most exposed to
+a project switch landing mid-flight; being able to run it against a fake session
+is what makes those outcomes testable at all, rather than inferred from an HTTP
+status code.
+"""
+
+import shutil
+import tempfile
+import unittest
+from contextlib import contextmanager
+from pathlib import Path
+
+from PIL import Image
+
+from engine.canvas import DrawingArea
+from engine.composition import Composition
+from engine.pens import DrawingSet
+from engine.pfm import REGISTRY
+from engine.pfm.base import PFM
+from web.services import pathfinding
+
+LAYER_A = """<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" viewBox="0 0 210 297">
+  <path d="M0 0 L10 0"/>
+</svg>"""
+
+TEST_PFM_ID = "_service_test_pfm"
+
+
+class FakeRegion:
+    def __init__(self, region_id="r1", name="Head"):
+        self.id = region_id
+        self.name = name
+        self.bbox_px = {"x": 0, "y": 0, "width": 4, "height": 4}
+
+
+class FakeProject:
+    """Just enough Project for a generate: images, settings, and a save counter."""
+
+    def __init__(self, root, project_id="p1", with_image=True):
+        self.id = project_id
+        self.dir = root
+        self.pfm_id = TEST_PFM_ID
+        self.composition = Composition()
+        self.area = DrawingArea()
+        self.drawing_set = DrawingSet()
+        self.regions = {}
+        self.saves = 0
+        self.image_path = None
+        if with_image:
+            self.image_path = root / "source.png"
+            Image.new("RGB", (8, 8), "white").save(self.image_path)
+
+    def save_composition_layers(self):
+        self.saves += 1
+
+    def get_region(self, region_id):
+        return self.regions.get(region_id)
+
+    def open_image(self):
+        if self.image_path is None or not self.image_path.exists():
+            return None
+        return Image.open(self.image_path).convert("RGB")
+
+    def open_region_image(self, region_id):
+        return self.open_image()
+
+    def open_region_mask(self, region_id):
+        return None
+
+    def open_layer_image(self, layer):
+        return self.open_image()
+
+    def open_field_mask(self, fid):
+        return None
+
+
+class FakeSession:
+    def __init__(self, project):
+        self.project = project
+        self.drawing = None
+        self.composition_dirty = False
+
+
+class ServiceTestCase(unittest.TestCase):
+    def setUp(self):
+        # A trivial registered PFM: this suite is about the orchestration around
+        # a run, not about any particular sampler.
+        self.pfm_runs = []
+        REGISTRY[TEST_PFM_ID] = PFM(
+            id=TEST_PFM_ID, name="Service test", family="grid", style="(grid)",
+            params=[], generate=self._generate,
+        )
+        self.addCleanup(REGISTRY.pop, TEST_PFM_ID, None)
+
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.project = FakeProject(self.root)
+        self.session = FakeSession(self.project)
+        self.undo_labels = []
+        self.applied_area = []
+        self.applied_drawing_set = []
+        self.deps = pathfinding.PathfindingDeps(
+            track_operation=self._track_operation,
+            push_undo=self.undo_labels.append,
+            apply_area=lambda data, project=None: self.applied_area.append(data),
+            apply_drawing_set=(
+                lambda data, project=None: self.applied_drawing_set.append(data)),
+        )
+
+    def _generate(self, work, vals, seed, size):
+        self.pfm_runs.append(vals)
+        return []
+
+    @contextmanager
+    def _track_operation(self):
+        """Stands in for the real registry: capture the project, then yield it."""
+        yield self.session.project
+
+    def add_layer(self, name="Layer", svg=LAYER_A, kind="svg"):
+        return self.project.composition.add_layer(svg, name, kind, {})
+
+    def run_generate(self, layer_id, data=None):
+        return pathfinding.generate_layer_pathfinding(
+            self.session, layer_id, data or {}, self.deps)
+
+
+class SuccessfulRunTest(ServiceTestCase):
+    def test_stamps_the_layer_and_persists_once(self):
+        layer = self.add_layer()
+        self.project.saves = 0
+
+        result = self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID})
+
+        self.assertIs(result.layer, layer)
+        self.assertIs(result.project, self.project)
+        self.assertEqual(layer.kind, "pathfinding")
+        self.assertEqual(layer.pathfinding_style["status"], "clean")
+        self.assertEqual(layer.pathfinding_style["pfm_id"], TEST_PFM_ID)
+        self.assertEqual(layer.source["pfm_id"], TEST_PFM_ID)
+        self.assertEqual(self.project.saves, 1)
+        self.assertIs(self.session.drawing, result.drawing)
+        self.assertTrue(self.session.composition_dirty)
+
+    def test_records_provenance_and_an_occlusion_footprint(self):
+        layer = self.add_layer()
+
+        self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID})
+
+        self.assertEqual(layer.occlusion_mask["type"], "rect")
+        self.assertEqual(layer.occlusion_mask["width"], round(layer.width, 4))
+        self.assertEqual(layer.pathfinding_style["cache"]["draft"], False)
+        self.assertIn("area", layer.source)
+
+    def test_a_draft_stays_stale_so_apply_is_still_offered(self):
+        layer = self.add_layer()
+
+        self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID, "draft": True})
+
+        self.assertEqual(layer.pathfinding_style["status"], "stale")
+        self.assertTrue(layer.pathfinding_style["cache"]["draft"])
+
+    def test_overwriting_artwork_snapshots_undo_but_a_draft_does_not(self):
+        layer = self.add_layer()
+
+        self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID})
+        self.assertEqual(self.undo_labels, ["regenerate “Layer”"])
+
+        self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID, "draft": True})
+        self.assertEqual(self.undo_labels, ["regenerate “Layer”"],
+                         "a draft preview must not flood the undo stack")
+
+    def test_request_overrides_reach_the_project_before_the_run(self):
+        layer = self.add_layer()
+        area = {"width": 100.0}
+        pens = {"pens": []}
+
+        self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID, "area": area,
+                                     "drawing_set": pens})
+
+        self.assertEqual(self.applied_area, [area])
+        self.assertEqual(self.applied_drawing_set, [pens])
+
+    def test_an_explicit_null_region_means_the_whole_image(self):
+        layer = self.add_layer()
+        self.project.regions["r1"] = FakeRegion()
+        layer.region_id = "r1"
+
+        self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID, "region_id": None})
+
+        self.assertIsNone(layer.region_id,
+                          "switching back to the whole image must take effect")
+
+
+class FailureTest(ServiceTestCase):
+    def test_unknown_layer(self):
+        with self.assertRaises(pathfinding.UnknownLayer):
+            self.run_generate("nope")
+        self.assertEqual(self.project.saves, 0)
+
+    def test_missing_source_image(self):
+        self.project.image_path = None
+        layer = self.add_layer()
+        self.project.saves = 0
+
+        with self.assertRaises(pathfinding.NoSourceImage) as caught:
+            self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID})
+
+        self.assertEqual(str(caught.exception), "No image loaded")
+        self.assertIs(caught.exception.project, self.project)
+        self.assertEqual(layer.pathfinding_style["status"], "error")
+        self.assertEqual(self.project.saves, 1,
+                         "the error is persisted so the badge survives a reload")
+
+    def test_unknown_pfm_keeps_the_existing_artwork(self):
+        layer = self.add_layer()
+        original_svg = layer.svg
+
+        with self.assertRaises(pathfinding.UnknownPfm):
+            self.run_generate(layer.id, {"pfm_id": "not_installed"})
+
+        self.assertEqual(layer.svg, original_svg,
+                         "a missing PFM must not destroy cached artwork")
+        self.assertEqual(layer.pathfinding_style["error"], "Unknown PFM")
+
+    def test_unknown_region(self):
+        layer = self.add_layer()
+
+        with self.assertRaises(pathfinding.UnknownRegion) as caught:
+            self.run_generate(layer.id,
+                              {"pfm_id": TEST_PFM_ID, "region_id": "ghost"})
+
+        self.assertIn("ghost", str(caught.exception))
+
+    def test_unopenable_image(self):
+        layer = self.add_layer()
+        self.project.open_image = lambda: None
+
+        with self.assertRaises(pathfinding.SourceImageUnavailable):
+            self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID})
+
+    def test_a_pfm_crash_never_reports_a_blank_message(self):
+        def boom(*args):
+            raise ValueError()   # stringifies to ""
+
+        REGISTRY[TEST_PFM_ID].generate = boom
+        layer = self.add_layer()
+
+        with self.assertRaises(pathfinding.GenerationFailed) as caught:
+            self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID})
+
+        self.assertEqual(str(caught.exception), "ValueError during path finding")
+        self.assertEqual(layer.pathfinding_style["error"],
+                         "ValueError during path finding")
+
+
+class ProjectSwitchTest(ServiceTestCase):
+    """The reason this operation was pulled out of the request handler."""
+
+    def test_a_switch_mid_run_discards_the_result(self):
+        layer = self.add_layer()
+        elsewhere = FakeProject(self.root, project_id="p2")
+        original = REGISTRY[TEST_PFM_ID].generate
+
+        def switch_then_generate(*args):
+            self.session.project = elsewhere   # the guard let one slip through
+            return original(*args)
+
+        REGISTRY[TEST_PFM_ID].generate = switch_then_generate
+        self.project.saves = 0
+
+        with self.assertRaises(pathfinding.ProjectChanged) as caught:
+            self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID})
+
+        self.assertIs(caught.exception.project, self.project,
+                      "the error reports the project the run was bound to")
+        self.assertEqual(self.project.saves, 0)
+        self.assertEqual(elsewhere.saves, 0,
+                         "the old project's layer must not be written into the new one")
+        self.assertIsNone(self.session.drawing)
+        self.assertFalse(self.session.composition_dirty)
+
+    def test_a_failure_after_a_switch_writes_nothing(self):
+        layer = self.add_layer()
+        elsewhere = FakeProject(self.root, project_id="p2")
+
+        def switch_then_fail(*args):
+            self.session.project = elsewhere
+            raise RuntimeError("pfm blew up")
+
+        REGISTRY[TEST_PFM_ID].generate = switch_then_fail
+        self.project.saves = 0
+
+        with self.assertRaises(pathfinding.GenerationFailed):
+            self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID})
+
+        self.assertEqual(layer.pathfinding_style["status"], "error",
+                         "the layer still remembers why, in memory")
+        self.assertEqual(self.project.saves, 0)
+        self.assertEqual(elsewhere.saves, 0)
+
+    def test_the_run_reads_settings_from_the_captured_project_only(self):
+        layer = self.add_layer()
+        captured_area = self.project.area
+        elsewhere = FakeProject(self.root, project_id="p2")
+        elsewhere.area = DrawingArea(width=1.0, height=1.0)
+        original = REGISTRY[TEST_PFM_ID].generate
+
+        def switch_then_generate(work, vals, seed, size):
+            self.session.project = elsewhere
+            return original(work, vals, seed, size)
+
+        REGISTRY[TEST_PFM_ID].generate = switch_then_generate
+
+        with self.assertRaises(pathfinding.ProjectChanged):
+            self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID})
+
+        self.assertIs(self.project.area, captured_area,
+                      "settings came from the captured project, not the new one")
+
+
+if __name__ == "__main__":
+    unittest.main()
