@@ -124,29 +124,35 @@ def create_segmentation_routes(deps: SegmentationRouteDeps) -> Blueprint:
             data, w, h = _normalize_image_orientation(data)
         except Exception as exc:
             return jsonify(error=f'Not a readable image: {exc}'), 400
-        project = session.project
-        # The source image still backs regions (SAM) and field masks; the raster
-        # layer is what the user sees and transforms.
-        project.set_image(data, f.filename)
-        # Fit (never crop) the image into the drawing area and centre it there;
-        # the user is free to move / resize / rotate it afterwards.
-        ix, iy, iw, ih = project.area.inner_rect_mm()
-        fit = min(iw / w, ih / h)
-        w_mm, h_mm = w * fit, h * fit
-        name = Path(f.filename).stem or 'Image'
-        layer = project.composition.add_raster_layer(
-            name, w_mm, h_mm,
-            source={'filename': f.filename, 'natural_width': w, 'natural_height': h},
-        )
-        layer.x = ix + (iw - w_mm) / 2
-        layer.y = iy + (ih - h_mm) / 2
-        project.set_layer_image(layer, data, f.filename)
-        project.save_composition_layers()
-        deps.mark_composition_dirty()
-        image_url = f'/api/source-image?v={int(time.time() * 1000)}'
-        return jsonify(ok=True, width=w, height=h, name=f.filename,
-                       image_url=image_url, layer_id=layer.id,
-                       composition=deps.composition_payload())
+        # Writing a full-resolution photo into the project twice (source image
+        # plus raster layer) is slow enough to overlap a project switch, so it
+        # registers as an operation and writes to the project it captured.
+        with session.operation('an image import') as project:
+            # The source image still backs regions (SAM) and field masks; the
+            # raster layer is what the user sees and transforms.
+            project.set_image(data, f.filename)
+            # Fit (never crop) the image into the drawing area and centre it
+            # there; the user is free to move / resize / rotate it afterwards.
+            ix, iy, iw, ih = project.area.inner_rect_mm()
+            fit = min(iw / w, ih / h)
+            w_mm, h_mm = w * fit, h * fit
+            name = Path(f.filename).stem or 'Image'
+            layer = project.composition.add_raster_layer(
+                name, w_mm, h_mm,
+                source={'filename': f.filename,
+                        'natural_width': w, 'natural_height': h},
+            )
+            layer.x = ix + (iw - w_mm) / 2
+            layer.y = iy + (ih - h_mm) / 2
+            project.set_layer_image(layer, data, f.filename)
+            if not session.save_layers_if_current(project):
+                return jsonify(
+                    error='Project changed while importing; image discarded'), 409
+            deps.mark_composition_dirty()
+            image_url = f'/api/source-image?v={int(time.time() * 1000)}'
+            return jsonify(ok=True, width=w, height=h, name=f.filename,
+                           image_url=image_url, layer_id=layer.id,
+                           composition=deps.composition_payload(project))
 
     @routes.route('/api/source-image')
     def api_source_image():

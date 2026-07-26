@@ -1,5 +1,4 @@
 import os, json, threading, queue, time, logging
-import contextlib, itertools
 from pathlib import Path
 
 from flask import Blueprint, request, jsonify, Response, send_file, g
@@ -240,75 +239,29 @@ def _switch_project(pid):
     _sync_current_svg_from_composition()
     return SESSION.project
 
+# Background workers are registered as probes rather than thread objects: the
+# globals above are rebound by _set_plot_thread / _set_process_thread (and by
+# tests), so the session has to read them at the moment it asks.
+SESSION.watch_worker('a plot', lambda: bool(_plot_thread and _plot_thread.is_alive()))
+SESSION.watch_worker('a drawing run',
+                     lambda: bool(_process_thread and _process_thread.is_alive()))
+
+
 def _project_transition_blocked():
-    if ((_process_thread and _process_thread.is_alive())
-            or (_plot_thread and _plot_thread.is_alive())
-            or _busy_operations()):
-        return jsonify(error='Project transition blocked while work is active'), 409
-    return None
+    """Render the session's busy state as the 409 a project route returns."""
+    reason = SESSION.busy_reason()
+    if reason is None:
+        return None
+    return jsonify(
+        error=f'Project transition blocked while {reason} is running'), 409
 
+def _composition(project=None):
+    return (project if project is not None else SESSION.project).composition
 
-# ── In-flight synchronous operations ──────────────────────────────────────────
-# The two thread globals above only cover work that runs on a background thread.
-# Per-layer pathfinding runs straight in the Flask request thread and was
-# invisible to the transition guard. A project switch landing in the middle of
-# it left the handler holding objects from the old project while every fresh
-# `SESSION.project` read returned the new one.
-_operations: dict[int, str] = {}   # id -> project id it started under
-_operations_lock = threading.Lock()
-_operation_seq = itertools.count(1)
-
-
-def _busy_operations() -> bool:
-    with _operations_lock:
-        return bool(_operations)
-
-
-@contextlib.contextmanager
-def track_operation():
-    """Register a synchronous operation, yielding the project it began under.
-
-    Callers should treat the yielded project as *the* project for the whole
-    operation rather than re-reading the global, and check
-    ``operation_project_changed`` before writing anything back.
-    """
-    # Project transitions hold SESSION.lock from their idle check through the
-    # actual switch. Taking that same lock here closes the check/register race:
-    # either this operation is registered first and the switch returns 409, or
-    # the switch completes first and this operation captures the new project.
-    with SESSION.lock:
-        project = SESSION.project
-        op_id = next(_operation_seq)
-        with _operations_lock:
-            _operations[op_id] = project.id
-    try:
-        yield project
-    finally:
-        with _operations_lock:
-            _operations.pop(op_id, None)
-
-
-def operation_project_changed(project) -> bool:
-    """True if the current project moved out from under a running operation."""
-    return project is not SESSION.project
-
-
-def _save_layers_if_current(project) -> bool:
-    """Persist layers only while ``project`` is still the open one.
-
-    Writing unconditionally could lose the completed result, save unrelated
-    new-project state, and let process-global drawing state cross projects.
-    """
-    if operation_project_changed(project):
-        return False
-    project.save_composition_layers()
-    return True
-
-def _composition():
-    return SESSION.project.composition
-
-def _composition_has_visible_layers():
-    return any(layer.visible for layer in _composition().layers)
+def _composition_has_visible_layers(project=None):
+    # Takes an optional project so a registered operation can ask about the one
+    # it captured rather than whichever is open by the time it asks.
+    return any(layer.visible for layer in _composition(project).layers)
 
 def _composed_svg_bytes():
     if not _composition_has_visible_layers():
@@ -843,7 +796,6 @@ def _drawing_set_from(data, project=None):
 # that have to land on the project before the PFM runs.
 
 _pathfinding_deps = pathfinding.PathfindingDeps(
-    track_operation=track_operation,
     push_undo=_push_undo,
     apply_area=_area_from,
     apply_drawing_set=_drawing_set_from,

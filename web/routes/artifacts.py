@@ -41,10 +41,12 @@ class ArtifactRouteDeps:
     # Composition access. A version thumbnail and an export both need the
     # composed page, but at different freshness: a version wants it recomposed
     # now, export streams it layer by layer.
-    has_visible_layers: Callable[[], bool]
+    # Both take an optional project, so a registered operation can ask about
+    # the one it captured rather than whichever is open by the time it asks.
+    has_visible_layers: Callable[..., bool]
     ensure_current_svg: Callable[[], bytes | None]
     recompose_current_svg: Callable[[], bytes | None]
-    composition: Callable[[], Any]
+    composition: Callable[..., Any]
     composition_payload: Callable[..., dict]
 
     svg_to_polylines: Callable[..., list]
@@ -83,25 +85,35 @@ def create_artifact_routes(deps: ArtifactRouteDeps) -> Blueprint:
     def api_versions():
         if request.method == 'POST':
             data = request.json or {}
-            # A version snapshots the visible page — layers plus geometry. There
-            # is no longer a second shape for the old single-Drawing pipeline:
-            # what you can see is what gets saved, so hiding every layer means
-            # there is nothing to snapshot rather than a version of invisible
-            # content.
-            svg = deps.ensure_current_svg() if deps.has_visible_layers() else None
-            if svg is None:
-                return jsonify(error='Nothing to save — process a drawing first'), 400
-            polylines = deps.svg_to_polylines(
-                svg, {**deps.settings, 'reordering': 'none'}, respect_stop=False
-            )
-            if not polylines:
-                return jsonify(error='Nothing to save — process a drawing first'), 400
-            version = session.project.add_version(
-                render_polyline_thumbnail(polylines),
-                name=data.get('name', ''),
-                notes=data.get('notes', ''),
-            )
-            return jsonify(ok=True, version=version.to_dict())
+            # Flattening the page to build the thumbnail is the same work a plot
+            # does, so this registers as an operation rather than running
+            # invisibly to the transition guard.
+            with session.operation('saving a version') as project:
+                # A version snapshots the visible page — layers plus geometry.
+                # There is no longer a second shape for the old single-Drawing
+                # pipeline: what you can see is what gets saved, so hiding every
+                # layer means there is nothing to snapshot rather than a version
+                # of invisible content.
+                svg = (deps.ensure_current_svg()
+                       if deps.has_visible_layers(project) else None)
+                if svg is None:
+                    return jsonify(
+                        error='Nothing to save — process a drawing first'), 400
+                polylines = deps.svg_to_polylines(
+                    svg, {**deps.settings, 'reordering': 'none'}, respect_stop=False
+                )
+                if not polylines:
+                    return jsonify(
+                        error='Nothing to save — process a drawing first'), 400
+                if session.project_changed(project):
+                    return jsonify(
+                        error='Project changed while saving; version discarded'), 409
+                version = project.add_version(
+                    render_polyline_thumbnail(polylines),
+                    name=data.get('name', ''),
+                    notes=data.get('notes', ''),
+                )
+                return jsonify(ok=True, version=version.to_dict())
         return jsonify(versions=[v.to_dict() for v in session.project.versions])
 
     @routes.route('/api/versions/<vid>', methods=['DELETE', 'PATCH'])
@@ -179,32 +191,38 @@ def create_artifact_routes(deps: ArtifactRouteDeps) -> Blueprint:
         same button returned two different kinds of zip depending on invisible
         state.
         """
-        if not deps.has_visible_layers():
-            return jsonify(error='Nothing to export'), 400
         # Composing/clipping a complex multi-layer page can take minutes, so
         # report per-layer progress over the event stream and let the client
-        # cancel it via /api/export/cancel.
-        deps.export_stop_event.clear()
+        # cancel it via /api/export/cancel. Minutes of work also means the
+        # project must not change underneath it: registering as an operation is
+        # what makes a switch mid-export a 409 instead of a file downloaded
+        # from a project the user has already left.
+        with session.operation('an export') as project:
+            if not deps.has_visible_layers(project):
+                return jsonify(error='Nothing to export'), 400
+            deps.export_stop_event.clear()
 
-        def on_progress(done, total):
-            deps.emit('progress', phase='export', done=done, total=total)
-            if deps.export_stop_event.is_set():
-                raise RuntimeError('__stopped__')
+            def on_progress(done, total):
+                deps.emit('progress', phase='export', done=done, total=total)
+                if deps.export_stop_event.is_set():
+                    raise RuntimeError('__stopped__')
 
-        try:
-            if request.args.get('split') == '1':
-                data = layer_svg_zip(deps.composition(), on_progress=on_progress)
-                return send_file(io.BytesIO(data),
-                                 mimetype='application/zip',
-                                 as_attachment=True,
-                                 download_name='plot_layers.zip')
-            svg = compose_visible_svg(deps.composition(), on_progress=on_progress)
-            return send_file(io.BytesIO(svg.encode()), mimetype='image/svg+xml',
-                             as_attachment=True, download_name='plot.svg')
-        except RuntimeError as exc:
-            if '__stopped__' in str(exc):
-                return jsonify(error='Export canceled', canceled=True), 409
-            raise
+            try:
+                if request.args.get('split') == '1':
+                    data = layer_svg_zip(deps.composition(project),
+                                         on_progress=on_progress)
+                    return send_file(io.BytesIO(data),
+                                     mimetype='application/zip',
+                                     as_attachment=True,
+                                     download_name='plot_layers.zip')
+                svg = compose_visible_svg(deps.composition(project),
+                                          on_progress=on_progress)
+                return send_file(io.BytesIO(svg.encode()), mimetype='image/svg+xml',
+                                 as_attachment=True, download_name='plot.svg')
+            except RuntimeError as exc:
+                if '__stopped__' in str(exc):
+                    return jsonify(error='Export canceled', canceled=True), 409
+                raise
 
     @routes.route('/api/export/cancel', methods=['POST'])
     def api_export_cancel():

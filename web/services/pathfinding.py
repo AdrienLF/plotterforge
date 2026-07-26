@@ -76,9 +76,6 @@ class GenerationFailed(PathfindingError):
 class PathfindingDeps:
     """Collaborators the run borrows from the application module."""
 
-    # Registers the run with the project-transition guard and yields the
-    # project it began under.
-    track_operation: Callable[[], Any]
     # Snapshots the composition before a regenerate overwrites artwork.
     push_undo: Callable[[str], None]
     # Apply the request's drawing-area / pen-set overrides to the project.
@@ -101,7 +98,9 @@ class PathfindingResult:
 
 def generate_layer_pathfinding(session, layer_id, data, deps, *, wide=None):
     """Generate, stamp and persist one layer. Raises `PathfindingError` on failure."""
-    with deps.track_operation() as project:
+    # Registering with the session is what makes a project switch during the
+    # run a 409 instead of a race; it also yields the project to bind to.
+    with session.operation('path finding') as project:
         # Resolve the layer only after capturing and registering the project.
         # Looking it up first left a small but real window where the layer came
         # from the old project and the operation captured the new one.
@@ -122,7 +121,7 @@ def generate_layer_pathfinding(session, layer_id, data, deps, *, wide=None):
             message = str(exc) or f'{type(exc).__name__} during path finding'
             _record_failure(session, project, layer, message)
             raise GenerationFailed(message, project) from exc
-        if project is not session.project:
+        if session.project_changed(project):
             # The transition guard should have refused the switch, but if one
             # slipped through, discard rather than write this layer into
             # another project's directory.
@@ -148,8 +147,7 @@ def _record_failure(session, project, layer, message):
     style['status'] = 'error'
     style['error'] = message
     layer.pathfinding_style = style
-    if project is session.project:
-        project.save_composition_layers()
+    session.save_layers_if_current(project)
 
 
 def _run(session, project, layer, data, deps, wide):

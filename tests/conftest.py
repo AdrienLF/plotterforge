@@ -51,7 +51,7 @@ _SESSION_REBOUND = (
     "cavalry_dismissed",
     "segmentation_adapter",
 )
-_SESSION_CONTAINERS = ("undo_stacks", "field_preview_cache")
+_SESSION_CONTAINERS = ("undo_stacks", "field_preview_cache", "_operations")
 
 _EVENTS = ("_stop_event", "_export_stop_event", "_pen_change_event")
 

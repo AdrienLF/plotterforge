@@ -78,9 +78,31 @@ class FakeProject:
 
 
 class FakeSession:
+    """The parts of web.session.Session a run touches, with the same semantics.
+
+    The real registry's own behaviour (locking, release on failure, what the
+    transition guard sees) is covered in test_operation_guard.py; here it only
+    has to capture a project and answer whether it is still the open one.
+    """
+
     def __init__(self, project):
         self.project = project
         self.composition_dirty = False
+        self.operations = []   # labels registered, in order
+
+    @contextmanager
+    def operation(self, label):
+        self.operations.append(label)
+        yield self.project
+
+    def project_changed(self, project):
+        return project is not self.project
+
+    def save_layers_if_current(self, project):
+        if self.project_changed(project):
+            return False
+        project.save_composition_layers()
+        return True
 
 
 class ServiceTestCase(unittest.TestCase):
@@ -103,7 +125,6 @@ class ServiceTestCase(unittest.TestCase):
         self.applied_drawing_set = []
         self.progress = []
         self.deps = pathfinding.PathfindingDeps(
-            track_operation=self._track_operation,
             push_undo=self.undo_labels.append,
             apply_area=lambda data, project=None: self.applied_area.append(data),
             apply_drawing_set=(
@@ -114,11 +135,6 @@ class ServiceTestCase(unittest.TestCase):
     def _generate(self, work, vals, seed, size):
         self.pfm_runs.append(vals)
         return []
-
-    @contextmanager
-    def _track_operation(self):
-        """Stands in for the real registry: capture the project, then yield it."""
-        yield self.session.project
 
     def add_layer(self, name="Layer", svg=LAYER_A, kind="svg"):
         return self.project.composition.add_layer(svg, name, kind, {})
@@ -144,6 +160,15 @@ class SuccessfulRunTest(ServiceTestCase):
         self.assertEqual(self.project.saves, 1)
         self.assertIsNotNone(result.drawing)
         self.assertTrue(self.session.composition_dirty)
+
+    def test_the_run_registers_with_the_session(self):
+        # Unregistered, a generate is invisible to the project-transition guard
+        # and a switch mid-run becomes a race instead of a 409.
+        layer = self.add_layer()
+
+        self.run_generate(layer.id, {"pfm_id": TEST_PFM_ID})
+
+        self.assertEqual(self.session.operations, ["path finding"])
 
     def test_records_provenance_and_an_occlusion_footprint(self):
         layer = self.add_layer()
@@ -201,7 +226,6 @@ class SuccessfulRunTest(ServiceTestCase):
     def test_progress_reporting_is_optional(self):
         """A caller that does not want progress must not have to pass a no-op."""
         self.deps = pathfinding.PathfindingDeps(
-            track_operation=self._track_operation,
             push_undo=self.undo_labels.append,
             apply_area=lambda data, project=None: None,
             apply_drawing_set=lambda data, project=None: None,

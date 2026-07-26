@@ -541,8 +541,7 @@ class GenerateBlocksProjectTransitionTest(unittest.TestCase):
     def tearDown(self):
         self.release.set()
         self.service._run = self.original_run
-        with self.server._operations_lock:
-            self.server._operations.clear()
+        self.server.SESSION._operations.clear()
 
     def test_switch_is_refused_while_a_generate_holds_the_project(self):
         server = self.server
