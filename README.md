@@ -148,6 +148,30 @@ Rerun it after pulling dependency or frontend changes.
 Open **http://localhost:7438**. The launchers are offline and side-effect-free:
 they never install, sync, build, download, or kill processes.
 
+### Remote access and request security
+
+The default server is local-only. It binds to `127.0.0.1`, accepts only
+`localhost` and loopback `Host` headers, and rejects state-changing browser
+requests whose `Origin` does not match the server.
+
+When intentionally exposing PlotterForge through a LAN address or reverse
+proxy, configure both the listening interface and the public names:
+
+```sh
+PLOTTER_HOST=0.0.0.0 \
+PLOTTER_TRUSTED_HOSTS=plotter.example,192.168.1.25 \
+PLOTTER_ALLOWED_ORIGINS=https://plotter.example \
+uv run --locked --no-sync python -m web.server
+```
+
+`PLOTTER_TRUSTED_HOSTS` is a comma-separated hostname/IP allowlist; do not add
+untrusted wildcard names. `PLOTTER_ALLOWED_ORIGINS` is a comma-separated list
+of exact `http://` or `https://` origins and is only needed when the browser's
+public origin differs from Flask's request origin, as it can behind a TLS
+proxy. Originless requests remain accepted for non-browser integrations such
+as Cavalry and the CLI, while requests explicitly marked by a browser as
+cross-site are rejected.
+
 ### If something goes wrong
 
 - **`uv` or Node.js not found** — install it, then rerun the setup script.

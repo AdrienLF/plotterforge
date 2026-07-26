@@ -16,6 +16,8 @@ from typing import Any, Callable
 
 from flask import Blueprint, Flask
 
+from web.request_security import install_request_security, request_security_defaults
+
 
 @dataclass(frozen=True)
 class AppComponents:
@@ -44,10 +46,12 @@ def create_app(
     app = Flask(__name__)
     app.config.from_mapping(
         JSON_SORT_KEYS=False,
+        **request_security_defaults(),
     )
     if config:
         app.config.update(config)
     app.before_request(components.before_request)
+    install_request_security(app)
     app.after_request(components.after_request)
     app.teardown_request(components.teardown_request)
     for blueprint in components.blueprints:
