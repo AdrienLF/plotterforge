@@ -141,29 +141,6 @@ class Studio {
 
 export const studio = new Studio();
 
-// Layer bounds on the page, accounting for an active crop and scale. Mirrors
-// engine.composition.effective_bounds on the backend.
-export function effectiveBounds(layer: CompositionLayerT) {
-  const s = layer.scale || 1;
-  const c = layer.crop;
-  const cx = c?.x || 0;
-  const cy = c?.y || 0;
-  const cw = c?.width || layer.width;
-  const ch = c?.height || layer.height;
-  return {
-    x: layer.x + s * cx,
-    y: layer.y + s * cy,
-    width: s * cw,
-    height: s * ch,
-  };
-}
-
-// Offset between a layer's visible top-left and its stored anchor (layer.x/y).
-export function anchorOffset(layer: CompositionLayerT) {
-  const s = layer.scale || 1;
-  return { x: s * (layer.crop?.x || 0), y: s * (layer.crop?.y || 0) };
-}
-
 export function pushLog(msg: string) {
   const t = new Date().toLocaleTimeString();
   studio.log = [...studio.log.slice(-200), `${t}  ${msg}`];

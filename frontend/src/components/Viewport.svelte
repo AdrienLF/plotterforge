@@ -7,7 +7,8 @@
     type AlignMode,
   } from "../lib/placement";
   import { plotPlayback } from "../lib/plotPlayback.svelte";
-  import { anchorOffset, effectiveBounds, studio } from "../lib/state.svelte";
+  import { anchorOffset, effectiveBounds } from "../lib/sceneGeometry";
+  import { studio } from "../lib/state.svelte";
   import {
     clientToPage,
     fitViewport,

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from "../../lib/api";
-  import { effectiveBounds, studio } from "../../lib/state.svelte";
+  import { effectiveBounds } from "../../lib/sceneGeometry";
+  import { studio } from "../../lib/state.svelte";
   import type { CompositionLayerT, MaskShape } from "../../lib/types";
   import type { ViewportPage } from "../../lib/viewportTransform";
 

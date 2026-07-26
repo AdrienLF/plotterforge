@@ -107,6 +107,11 @@ stream and blocks project switches while it runs, but it cannot be cancelled,
 and a proxy with a short idle timeout will give up on it. Moving it to a
 background job is a known, deliberate not-yet.
 
+Viewport crop, scale, rotation and occlusion mirror the export engine through
+Python-generated conformance fixtures; the intentional flat-nib preview
+difference is documented in
+[the viewport geometry contract](docs/viewport-geometry.md).
+
 Style controls are declared as typed schemas in `engine/params.py`, and the
 manual's parameter reference is generated from them. See
 [Development](#development).

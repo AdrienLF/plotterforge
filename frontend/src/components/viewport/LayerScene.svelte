@@ -1,7 +1,13 @@
 <script lang="ts">
   import { renderFlatNibPreview, penMatchSvg } from "../../lib/flatNib";
-  import { effectiveBounds, studio } from "../../lib/state.svelte";
-  import type { CompositionLayerT, MaskShape } from "../../lib/types";
+  import {
+    effectiveBounds,
+    maskClip,
+    occludersForLayer,
+    transformOrigin,
+  } from "../../lib/sceneGeometry";
+  import { studio } from "../../lib/state.svelte";
+  import type { CompositionLayerT } from "../../lib/types";
   import type { ViewportPage } from "../../lib/viewportTransform";
 
   let {
@@ -68,99 +74,14 @@
     return url;
   }
 
-  function maskClip(layer: CompositionLayerT): string {
-    const mask = layer.mask;
-    if (!mask) return "none";
-    const scale = (layer.scale || 1) * pxPerMm;
-    if (mask.type === "rect") {
-      const left = mask.x * scale;
-      const top = mask.y * scale;
-      const right = (mask.x + mask.width) * scale;
-      const bottom = (mask.y + mask.height) * scale;
-      return `polygon(${left}px ${top}px, ${right}px ${top}px, ${right}px ${bottom}px, ${left}px ${bottom}px)`;
-    }
-    if (mask.type === "ellipse") {
-      return `ellipse(${mask.rx * scale}px ${mask.ry * scale}px at ${mask.cx * scale}px ${mask.cy * scale}px)`;
-    }
-    return `path("${mask.d.replace(
-      /-?\d*\.?\d+(?:e[-+]?\d+)?/gi,
-      (number) => String(+number * scale),
-    )}")`;
-  }
-
-  type Rect = { x: number; y: number; width: number; height: number };
-  const round3 = (value: number) => Math.round(value * 1000) / 1000;
-
-  function rectToPage(layer: CompositionLayerT, rect: Rect): Rect {
-    const scale = layer.scale || 1;
-    return {
-      x: layer.x + scale * rect.x,
-      y: layer.y + scale * rect.y,
-      width: scale * rect.width,
-      height: scale * rect.height,
-    };
-  }
-
-  function rectToLayer(layer: CompositionLayerT, rect: Rect): Rect {
-    const scale = layer.scale || 1;
-    return {
-      x: (rect.x - layer.x) / scale,
-      y: (rect.y - layer.y) / scale,
-      width: rect.width / scale,
-      height: rect.height / scale,
-    };
-  }
-
-  // Convert an upper layer's occlusion mask into the lower layer's local space.
-  // Phase 10 replaces this frontend mirror with an authoritative scene contract.
-  function maskToLayer(
-    layer: CompositionLayerT,
-    upper: CompositionLayerT,
-    mask: MaskShape,
-  ): MaskShape | null {
-    if (mask.type === "rect") {
-      const rect = rectToLayer(layer, rectToPage(upper, mask));
-      return { type: "rect", ...rect };
-    }
-    if (mask.type === "path") {
-      const upperScale = upper.scale || 1;
-      const layerScale = layer.scale || 1;
-      let index = 0;
-      const d = mask.d.replace(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi, (number) => {
-        const value = +number;
-        const pageValue =
-          index % 2 === 0
-            ? upper.x + upperScale * value
-            : upper.y + upperScale * value;
-        const origin = index % 2 === 0 ? layer.x : layer.y;
-        index += 1;
-        return String(round3((pageValue - origin) / layerScale));
-      });
-      return { type: "path", d };
-    }
-    return null;
-  }
-
-  function occludersForLayer(layer: CompositionLayerT): MaskShape[] {
-    const visible = studio.composition.layers.filter((candidate) => candidate.visible);
-    const index = visible.indexOf(layer);
-    if (index < 0) return [];
-    const occluders: MaskShape[] = [];
-    for (const upper of visible.slice(index + 1)) {
-      const mask = upper.occlusion_mask;
-      if (!upper.occlude_below || !mask) continue;
-      const mapped = maskToLayer(layer, upper, mask);
-      if (mapped) occluders.push(mapped);
-    }
-    return occluders;
-  }
 </script>
 
 {#each studio.composition.layers.filter((layer) => layer.visible) as layer (layer.id)}
   {@const bounds = effectiveBounds(layer)}
   {@const cropX = layer.crop?.x ?? 0}
   {@const cropY = layer.crop?.y ?? 0}
-  {@const occluders = occludersForLayer(layer)}
+  {@const origin = transformOrigin(layer)}
+  {@const occluders = occludersForLayer(studio.composition.layers, layer.id)}
   <div
     class="art"
     class:selected={layer.id === studio.composition.selected_layer_id}
@@ -172,7 +93,7 @@
     style:height={`${bounds.height * pxPerMm}px`}
     style:transform={layer.rotation ? `rotate(${layer.rotation}deg)` : undefined}
     style:transform-origin={layer.rotation
-      ? `${(layer.x + (layer.scale || 1) * (layer.width / 2) - bounds.x) * pxPerMm}px ${(layer.y + (layer.scale || 1) * (layer.height / 2) - bounds.y) * pxPerMm}px`
+      ? `${origin.x * pxPerMm}px ${origin.y * pxPerMm}px`
       : undefined}
     onpointerdown={(event) => onLayerPointerDown(event, layer.id)}
     role="application"
@@ -184,7 +105,7 @@
       style:top={`${-cropY * (layer.scale || 1) * pxPerMm}px`}
       style:width={`${layer.width * (layer.scale || 1) * pxPerMm}px`}
       style:height={`${layer.height * (layer.scale || 1) * pxPerMm}px`}
-      style:clip-path={maskClip(layer)}
+      style:clip-path={maskClip(layer, pxPerMm)}
     >
       {#if layerShowsRaster(layer)}
         <img class="layer-raster" src={layerRasterUrl(layer)} alt="" />

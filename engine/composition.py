@@ -446,6 +446,45 @@ def _upper_occlusion_masks(
     return masks
 
 
+def composition_scene_geometry(comp: Composition) -> dict:
+    """Describe the geometry the viewport must mirror.
+
+    The browser recomputes this small model while a pointer is moving so drag,
+    crop and scale feedback stays synchronous.  Python remains authoritative:
+    deterministic fixtures generated from this function are exercised by the
+    TypeScript implementation, preventing the viewport and export paths from
+    drifting independently.
+    """
+    visible = [layer for layer in comp.layers if layer.visible]
+    layers = []
+    for index, layer in enumerate(visible):
+        bounds = effective_bounds(layer)
+        scale = float(layer.scale or 1)
+        layers.append(
+            {
+                "id": layer.id,
+                "bounds": bounds,
+                "rotated_bounds": rotated_page_bounds(layer),
+                # CSS transform-origin is relative to the cropped element,
+                # whereas SVG rotation uses the full layer-local centre.
+                "transform_origin": {
+                    "x": layer.x + scale * layer.width / 2 - bounds["x"],
+                    "y": layer.y + scale * layer.height / 2 - bounds["y"],
+                },
+                "anchor_offset": {
+                    "x": scale * (
+                        float(layer.crop.get("x", 0) or 0) if layer.crop else 0
+                    ),
+                    "y": scale * (
+                        float(layer.crop.get("y", 0) or 0) if layer.crop else 0
+                    ),
+                },
+                "occluders": _upper_occlusion_masks(visible, index),
+            }
+        )
+    return {"layers": layers}
+
+
 # Stroke-level HLR is heavy (shapely buffers/unions over every stroke), and
 # compose runs on every layer tweak — cache baked bodies by the stack state.
 _HLR_CACHE: dict[str, dict[str, str]] = {}

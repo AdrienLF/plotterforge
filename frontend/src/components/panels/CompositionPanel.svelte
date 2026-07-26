@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api } from "../../lib/api";
-  import { anchorOffset, effectiveBounds, studio } from "../../lib/state.svelte";
+  import { anchorOffset, effectiveBounds } from "../../lib/sceneGeometry";
+  import { studio } from "../../lib/state.svelte";
   import type { CompositionLayerT } from "../../lib/types";
   import NumStep from "../NumStep.svelte";
 
