@@ -161,6 +161,18 @@ class SuccessfulRunTest(ServiceTestCase):
         self.assertIsNotNone(result.drawing)
         self.assertTrue(self.session.composition_dirty)
 
+    def test_standalone_pathfinding_output_is_always_paths_only(self):
+        layer = self.add_layer()
+        layer.display_mode = "both"
+
+        self.run_generate(
+            layer.id,
+            {"pfm_id": TEST_PFM_ID, "display_mode": "raster"},
+        )
+
+        self.assertEqual(layer.kind, "pathfinding")
+        self.assertEqual(layer.display_mode, "pathfinding")
+
     def test_the_run_registers_with_the_session(self):
         # Unregistered, a generate is invisible to the project-transition guard
         # and a switch mid-run becomes a race instead of a 409.

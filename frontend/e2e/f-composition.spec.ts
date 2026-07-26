@@ -108,6 +108,11 @@ test("deleting the last raster layer leaves an empty canvas", async ({
 
   await expect(page.locator(".layer")).toHaveCount(1);
   await expect(page.locator(".layer-raster")).toBeVisible();
+  const thumbnail = page.locator(".layer .raster-thumbnail");
+  await expect(thumbnail).toBeVisible();
+  await expect
+    .poll(() => thumbnail.evaluate((image: HTMLImageElement) => image.naturalWidth))
+    .toBeGreaterThan(0);
   await page.locator(".layer").locator('button[title="Delete"]').click();
 
   await expect(page.locator(".layer")).toHaveCount(0);
@@ -119,6 +124,58 @@ test("deleting the last raster layer leaves an empty canvas", async ({
   // Deleting the layer does not discard the project-level source image: it
   // remains available for an explicit region-selection or field-paint flow.
   expect((await request.get(`${baseURL}/api/source-image`)).ok()).toBeTruthy();
+});
+
+test("deleting a raster then adding path finding cannot restore its image", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  await freshProject(request, baseURL!, "E2E raster ownership lifecycle");
+  const upload = await request.post(`${baseURL}/api/image`, {
+    multipart: {
+      file: {
+        name: "sample.png",
+        mimeType: "image/png",
+        buffer: readFileSync(join(ASSETS, "sample.png")),
+      },
+    },
+  });
+  const rasterLayerId = (await upload.json()).layer_id;
+  await gotoApp(page);
+
+  await page.locator(".layer").locator('button[title="Delete"]').click();
+  await expect(page.locator(".layer-raster")).toHaveCount(0);
+  await page.getByRole("button", { name: "＋ Path finding" }).click();
+
+  await expect(page.locator(".layer")).toHaveCount(1);
+  await expect(page.locator(".layer-raster")).toHaveCount(0);
+  await expect(page.locator(".raster-thumbnail")).toHaveCount(0);
+  await expect(page.locator(".source-frame")).toHaveCount(0);
+
+  const composition = await waitForComposition(
+    request,
+    baseURL!,
+    (candidate) =>
+      candidate.layers.length === 1 &&
+      candidate.layers[0]?.kind === "pathfinding",
+    "wait for the blank pathfinding layer",
+  );
+  const pathfindingLayerId = composition.layers[0].id;
+  expect(
+    (
+      await request.get(
+        `${baseURL}/api/composition/layers/${pathfindingLayerId}/raster`,
+      )
+    ).status(),
+  ).toBe(404);
+  expect(
+    (
+      await request.get(
+        `${baseURL}/api/composition/layers/${rasterLayerId}/raster`,
+      )
+    ).status(),
+  ).toBe(404);
 });
 
 test("undoing raster deletion restores the raster layer and canvas", async ({
@@ -145,6 +202,7 @@ test("undoing raster deletion restores the raster layer and canvas", async ({
 
   await expect(page.locator(".layer")).toHaveCount(1);
   await expect(page.locator(".layer-raster")).toBeVisible();
+  await expect(page.locator(".layer .raster-thumbnail")).toBeVisible();
   await expect(page.locator(".page .placeholder")).toHaveCount(0);
 });
 

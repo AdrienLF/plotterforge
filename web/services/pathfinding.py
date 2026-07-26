@@ -250,8 +250,9 @@ def _stamp_layer(project, layer, drawing, data, params, pfm_id, region, style,
         layer.width, layer.height = parse_svg_size_mm(svg)
         layer.kind = 'pathfinding'
         layer.region_id = region.id if region else None
-        layer.display_mode = layers.normalize_display_mode(
-            data.get('display_mode') or layer.display_mode)
+        # Standalone pathfinding output is vector-only. The source image remains
+        # an analysis input, not display content owned by this layer.
+        layer.display_mode = 'pathfinding'
         layer.source = {
             'pfm_id': pfm_id,
             'params': params,

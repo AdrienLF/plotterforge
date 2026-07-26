@@ -3,6 +3,7 @@
   import { anchorOffset, effectiveBounds } from "../../lib/sceneGeometry";
   import { studio } from "../../lib/state.svelte";
   import type { CompositionLayerT } from "../../lib/types";
+  import LayerThumbnail from "./LayerThumbnail.svelte";
   import NumStep from "../NumStep.svelte";
 
   const layersTopFirst = $derived([...studio.composition.layers].reverse());
@@ -168,6 +169,7 @@
             checked={layer.visible}
             onchange={(e) => setVisible(layer.id, (e.target as HTMLInputElement).checked)}
           />
+          <LayerThumbnail {layer} />
           <button class="pick" onclick={() => api.selectLayer(layer.id)}>
             <span>
               {layer.name}
@@ -345,7 +347,7 @@
   }
   .layer {
     display: grid;
-    grid-template-columns: 20px minmax(0, 1fr);
+    grid-template-columns: 20px 46px minmax(0, 1fr);
     gap: 6px;
     align-items: center;
     border: 1px solid var(--line);
@@ -377,11 +379,11 @@
     font-style: normal;
   }
   .name {
-    grid-column: 2;
+    grid-column: 2 / -1;
     width: 100%;
   }
   .actions {
-    grid-column: 2;
+    grid-column: 2 / -1;
     display: grid;
     grid-template-columns: repeat(5, 1fr);
     gap: 4px;
@@ -408,7 +410,7 @@
     vertical-align: 1px;
   }
   .occlusion {
-    grid-column: 2;
+    grid-column: 2 / -1;
     display: flex;
     align-items: center;
     gap: 6px;

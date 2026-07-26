@@ -41,7 +41,7 @@ test("debug mode records an LLM-readable redacted user journey", async ({
     .locator('input[type="file"]')
     .setInputFiles(join(ASSETS, "sample.png"));
   await expect(page.locator(".menubar")).toContainText("sample.png");
-  await page.locator(".layer .pick").click();
+  await page.locator(".layer").locator('button[title="Delete"]').click();
   await page.getByRole("button", { name: "＋ Generator" }).click();
   await page.getByRole("button", { name: "✦ Generate", exact: true }).click();
   await waitForGeneratedLayer(request, baseURL!);
@@ -86,6 +86,14 @@ test("debug mode records an LLM-readable redacted user journey", async ({
   );
   expect(uploadResponse).toMatchObject({ status: 200, ok: true });
   expect(uploadResponse?.request_id).toMatch(/^req_/);
+  expect(
+    events.some(
+      (event) =>
+        event.kind === "api.response" &&
+        event.method === "DELETE" &&
+        event.path.startsWith("/api/composition/layers/"),
+    ),
+  ).toBe(true);
 
   const generatedState = events.find(
     (event) =>

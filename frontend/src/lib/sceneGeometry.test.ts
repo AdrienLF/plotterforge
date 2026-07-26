@@ -66,7 +66,7 @@ const rasterEligibility = [
       display_mode: "pathfinding",
       pathfinding_style: {},
     },
-    expected: true,
+    expected: false,
   },
   {
     name: "generated pathfinding-only raster layer",
@@ -78,13 +78,13 @@ const rasterEligibility = [
     expected: false,
   },
   {
-    name: "combined pathfinding layer",
+    name: "vector pathfinding layer asking for both",
     layer: {
       kind: "pathfinding",
       display_mode: "both",
       pathfinding_style: { enabled: true },
     },
-    expected: true,
+    expected: false,
   },
   {
     name: "generator",

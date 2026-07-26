@@ -22,6 +22,7 @@ from typing import Any, Callable
 from xml.etree import ElementTree as ET
 
 from flask import Blueprint, g, jsonify, request, send_file
+from PIL import Image
 
 from engine import accel, svg_io
 from engine.composition import (
@@ -301,10 +302,13 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
             layers.mark_style_stale(layer, session.project.pfm_id)
         if 'display_mode' in data:
             try:
-                layer.display_mode = layers.normalize_display_mode(
+                display_mode = layers.normalize_display_mode(
                     data.get('display_mode'))
             except ValueError as exc:
                 return jsonify(error=str(exc)), 400
+            if layer.kind != 'raster' and display_mode != 'pathfinding':
+                return jsonify(error='Vector layer supports paths only'), 400
+            layer.display_mode = display_mode
         if 'occlude_below' in data:
             layer.occlude_below = bool(data.get('occlude_below'))
         if 'occlusion_mode' in data:
@@ -440,34 +444,35 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
         layer = layer_by_id(layer_id)
         if not layer:
             return jsonify(error='Unknown layer'), 404
-        project = session.project
-        if layer.kind == 'raster':
-            # Raster layers own their image: serve it raw (uncropped); the layer
-            # transform positions it in the viewport.
-            if not layer.image_path:
-                return jsonify(error='Layer image missing'), 404
-            path = project.dir / layer.image_path
-            if not path.exists():
-                return jsonify(error='Layer image missing'), 404
-            return send_file(path)
-        if layer.kind != 'pathfinding':
-            # Vector-only layers must never inherit the retained project import.
-            # That source remains available for explicit pathfinding/region flows,
-            # but it is not a visual fallback for generator, SVG, or bridge layers.
+        if layer.kind != 'raster':
+            # Project source images may remain available to explicit analysis
+            # tools, but visual raster bytes are owned only by raster layers.
             return jsonify(error='Layer has no raster source'), 404
-        region_id = layer.region_id or (layer.source or {}).get('region_id')
-        image = (project.open_region_image(region_id) if region_id
-                 else project.open_image())
-        if image is None:
-            return jsonify(error='No region image available'), 404
-        # Match what pathfinding analysed (area.prepare_image), so the displayed
-        # raster lines up with the generated paths instead of being stretched to a
-        # different aspect ratio. ponytail: reuses prepare_image, no separate path.
-        image = project.area.prepare_image(image)
+        path = session.project.dir / layer.image_path if layer.image_path else None
+        if path is None or not path.exists():
+            return jsonify(error='Layer image missing'), 404
+        return send_file(path)
+
+    @routes.route('/api/composition/layers/<layer_id>/thumbnail')
+    def api_composition_layer_thumbnail(layer_id):
+        """Serve a bounded preview of the raster owned by one layer."""
+        layer = layer_by_id(layer_id)
+        if not layer:
+            return jsonify(error='Unknown layer'), 404
+        if layer.kind != 'raster':
+            return jsonify(error='Layer has no raster source'), 404
+        path = session.project.dir / layer.image_path if layer.image_path else None
+        if path is None or not path.exists():
+            return jsonify(error='Layer image missing'), 404
+        with Image.open(path) as source:
+            image = source.convert('RGBA')
+        image.thumbnail((96, 96), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
-        image.convert('RGBA').save(buf, format='PNG')
+        image.save(buf, format='PNG')
         buf.seek(0)
-        return send_file(buf, mimetype='image/png')
+        response = send_file(buf, mimetype='image/png', max_age=3600)
+        response.headers['Cache-Control'] = 'private, max-age=3600'
+        return response
 
     def _generation_stats(drawing):
         """Per-run shape totals and per-pen counts driving the Pens panel usage %

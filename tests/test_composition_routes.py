@@ -259,6 +259,23 @@ class MutationPersistenceTest(unittest.TestCase):
         self.assertEqual(self.h.session.project.saves, 0,
                          "a rejected patch must not persist a partial edit")
 
+    def test_vector_layer_rejects_raster_display_modes(self):
+        layer = self.h.add_layer()
+        self.h.settle()
+
+        for mode in ("raster", "both"):
+            with self.subTest(mode=mode):
+                response = self.h.client.patch(
+                    f"/api/composition/layers/{layer.id}",
+                    json={"display_mode": mode},
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(
+                    response.get_json()["error"],
+                    "Vector layer supports paths only",
+                )
+        self.assertEqual(self.h.session.project.saves, 0)
+
     def test_patch_validates_mask_shape(self):
         layer = self.h.add_layer()
 

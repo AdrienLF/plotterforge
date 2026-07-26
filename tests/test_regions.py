@@ -187,7 +187,7 @@ class SmartRegionLayerApiTest(unittest.TestCase):
         project_mod.PROJECTS_DIR = self._orig_dir
         self._tmp.cleanup()
 
-    def test_masked_raster_endpoint_returns_region_alpha(self):
+    def test_region_pathfinding_layer_does_not_expose_source_as_raster(self):
         layer = server.SESSION.project.composition.add_layer(
             '<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" viewBox="0 0 10 10"></svg>',
             "Face",
@@ -200,13 +200,10 @@ class SmartRegionLayerApiTest(unittest.TestCase):
 
         response = self.client.get(f"/api/composition/layers/{layer.id}/raster")
 
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.mimetype, "image/png")
-        image = Image.open(io.BytesIO(response.data)).convert("RGBA")
-        # The endpoint serves the prepared raster (matches what pathfinding
-        # analysed), so exact dimensions/positions vary — but the region alpha
-        # must survive: both fully transparent and fully opaque pixels present.
-        self.assertEqual(image.getchannel("A").getextrema(), (0, 255))
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            response.get_json()["error"], "Layer has no raster source"
+        )
 
     def test_layer_style_generation_updates_only_target_layer(self):
         target = server.SESSION.project.composition.add_layer(

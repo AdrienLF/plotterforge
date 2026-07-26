@@ -60,6 +60,22 @@ function cleanLabel(value: string | null | undefined) {
   return (value ?? "").replace(/\s+/g, " ").trim().slice(0, 120);
 }
 
+/** Reduce free-form status copy to a content-free debugging phase. */
+export function debugStatus(status: string) {
+  const value = cleanLabel(status);
+  if (!value) return "";
+  if (/^idle$/i.test(value)) return "Idle";
+  if (/^ready$/i.test(value)) return "Ready";
+  if (/^loading\b/i.test(value)) return "Loading";
+  if (/generat/i.test(value)) return "Generating";
+  if (/process/i.test(value)) return "Processing";
+  if (/export/i.test(value)) return "Exporting";
+  if (/plot/i.test(value)) return "Plotting";
+  if (/error|fail/i.test(value)) return "Error";
+  if (/cavalry/i.test(value)) return "Cavalry";
+  return "Active";
+}
+
 function meaningfulTarget(target: EventTarget | null): Element | null {
   if (!(target instanceof Element)) return null;
   return (
@@ -89,13 +105,21 @@ function targetDescriptor(target: EventTarget | null) {
     (html instanceof HTMLButtonElement || html instanceof HTMLAnchorElement
       ? html.textContent
       : "");
-  if (element.matches(".layer .pick")) ownLabel = "Select layer";
-  if (
-    element instanceof HTMLInputElement &&
-    element.type === "checkbox" &&
-    element.closest(".layer")
-  ) {
-    ownLabel = "Toggle layer visibility";
+  if (element.closest(".layer")) {
+    if (element.matches(".pick")) {
+      ownLabel = "Select layer";
+    } else if (
+      element instanceof HTMLInputElement &&
+      element.type === "checkbox"
+    ) {
+      ownLabel = "Toggle layer visibility";
+    } else if (element.matches("input.name")) {
+      ownLabel = "Rename layer";
+    } else if (element instanceof HTMLButtonElement) {
+      ownLabel = html.getAttribute("title") || "Layer action";
+    } else if (element.matches("label.occlusion")) {
+      ownLabel = "Layer occlusion";
+    }
   }
   if (element.matches(".art")) ownLabel = "Canvas layer";
   return {

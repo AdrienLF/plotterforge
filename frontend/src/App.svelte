@@ -4,7 +4,11 @@
   import { api, connectStream } from "./lib/api";
   import { plotPlayback } from "./lib/plotPlayback.svelte";
   import { isSvgFile } from "./lib/files";
-  import { startDebugTrace, type DebugState } from "./lib/debugTrace";
+  import {
+    debugStatus,
+    startDebugTrace,
+    type DebugState,
+  } from "./lib/debugTrace";
   import type { AlignMode } from "./lib/placement";
   import MenuBar from "./components/MenuBar.svelte";
   import StepTabs from "./components/StepTabs.svelte";
@@ -28,7 +32,7 @@
   function debugState(): DebugState {
     return {
       step: studio.step,
-      status: studio.status,
+      status: debugStatus(studio.status),
       processing: studio.processing,
       plotting: studio.plotting,
       exporting: studio.exporting,

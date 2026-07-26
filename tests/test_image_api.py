@@ -23,9 +23,9 @@ class ImageApiTest(unittest.TestCase):
         project_mod.PROJECTS_DIR = self.old_projects_dir
         self.tmp.cleanup()
 
-    def _png_bytes(self) -> bytes:
+    def _png_bytes(self, size=(3, 2)) -> bytes:
         buf = io.BytesIO()
-        Image.new("RGB", (3, 2), "red").save(buf, format="PNG")
+        Image.new("RGB", size, "red").save(buf, format="PNG")
         return buf.getvalue()
 
     def _upload(self):
@@ -73,6 +73,30 @@ class ImageApiTest(unittest.TestCase):
             self.assertEqual(served.size, (3, 2))
         raster.close()
 
+    def test_raster_layer_thumbnail_is_a_bounded_png(self):
+        response = self.client.post(
+            "/api/image",
+            data={
+                "file": (
+                    io.BytesIO(self._png_bytes((240, 120))),
+                    "large.png",
+                )
+            },
+            content_type="multipart/form-data",
+        )
+        layer_id = response.get_json()["layer_id"]
+
+        thumbnail = self.client.get(
+            f"/api/composition/layers/{layer_id}/thumbnail"
+        )
+
+        self.assertEqual(thumbnail.status_code, 200)
+        self.assertEqual(thumbnail.mimetype, "image/png")
+        self.assertIn("private", thumbnail.headers["Cache-Control"])
+        with Image.open(io.BytesIO(thumbnail.data)) as served:
+            self.assertEqual(served.size, (96, 48))
+        thumbnail.close()
+
     def test_exif_orientation_is_baked_in_so_aspect_is_correct(self):
         # A 600x200 JPEG tagged orientation 6 renders as 200x600 in browsers;
         # the layer box and stored pixels must agree with that.
@@ -111,7 +135,7 @@ class ImageApiTest(unittest.TestCase):
                      if l["id"] == layer_id)
         self.assertAlmostEqual(layer["rotation"], 45.0)
 
-    def test_retained_source_is_only_served_to_raster_backed_layers(self):
+    def test_retained_source_is_never_served_as_an_unowned_layer_raster(self):
         payload = self._upload().get_json()
         composition = server.SESSION.project.composition
         self.assertTrue(composition.delete_layer(payload["layer_id"]))
@@ -141,9 +165,17 @@ class ImageApiTest(unittest.TestCase):
         response = self.client.get(
             f"/api/composition/layers/{pathfinding.id}/raster"
         )
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.mimetype, "image/png")
-        response.close()
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(
+            response.get_json()["error"], "Layer has no raster source"
+        )
+        thumbnail = self.client.get(
+            f"/api/composition/layers/{pathfinding.id}/thumbnail"
+        )
+        self.assertEqual(thumbnail.status_code, 404)
+        self.assertEqual(
+            thumbnail.get_json()["error"], "Layer has no raster source"
+        )
 
         broken_raster = composition.add_raster_layer(
             "Missing raster", 10, 10, {}

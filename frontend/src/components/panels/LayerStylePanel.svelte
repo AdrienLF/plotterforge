@@ -201,7 +201,11 @@
 
   async function setEnabled(enabled: boolean) {
     if (!layer) return;
-    if (!enabled && layer.display_mode === "pathfinding") {
+    if (
+      !enabled &&
+      layer.kind === "raster" &&
+      layer.display_mode === "pathfinding"
+    ) {
       layer.display_mode = "raster";
       await api.patchLayer(layer.id, { display_mode: "raster" });
     }
@@ -328,9 +332,13 @@
 
         <div class="row display">
           <span>Display</span>
-          <button class:on={(layer.display_mode ?? "pathfinding") === "raster"} onclick={() => setDisplay("raster")}>Raster</button>
-          <button class:on={(layer.display_mode ?? "pathfinding") === "pathfinding"} onclick={() => setDisplay("pathfinding")}>Paths</button>
-          <button class:on={(layer.display_mode ?? "pathfinding") === "both"} onclick={() => setDisplay("both")}>Both</button>
+          {#if layer.kind === "raster"}
+            <button class:on={(layer.display_mode ?? "pathfinding") === "raster"} onclick={() => setDisplay("raster")}>Raster</button>
+            <button class:on={(layer.display_mode ?? "pathfinding") === "pathfinding"} onclick={() => setDisplay("pathfinding")}>Paths</button>
+            <button class:on={(layer.display_mode ?? "pathfinding") === "both"} onclick={() => setDisplay("both")}>Both</button>
+          {:else}
+            <span class="paths-only">Paths only</span>
+          {/if}
         </div>
 
         <label class="check">
@@ -551,6 +559,9 @@
   .display span {
     color: var(--text-dim);
     font-size: 11px;
+  }
+  .display .paths-only {
+    grid-column: 2 / -1;
   }
   .display button {
     padding: 4px 6px;

@@ -60,6 +60,7 @@ def test_composition_surface_is_served_by_its_own_blueprint():
         "/api/composition/layers/<layer_id>/duplicate",
         "/api/composition/layers/<layer_id>/move",
         "/api/composition/layers/<layer_id>/raster",
+        "/api/composition/layers/<layer_id>/thumbnail",
         "/api/composition/layers/<layer_id>/pathfinding/generate",
     ):
         assert owners.get(path) == "composition", path
@@ -159,4 +160,3 @@ def test_blueprint_request_hooks_run_on_factory_app():
 
     assert response.status_code == 200
     assert response.headers["X-Request-Id"].startswith("req_")
-

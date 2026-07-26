@@ -17,6 +17,8 @@ test("C1: add path-finding layer creates stale layer and opens editor", async ({
   // The LayerStylePanel (floating PF editor) opens automatically.
   // UX: the editor is the right entry point — a new user can start immediately.
   await expect(page.locator('[aria-label="Layer style"]')).toBeVisible();
+  await expect(page.locator(".display .paths-only")).toHaveText("Paths only");
+  await expect(page.locator(".display button")).toHaveCount(0);
 
   // The status shows "stale" (no pathfinding has run yet).
   await expect(page.locator(".layer-style em.dirty")).toBeVisible();
@@ -132,16 +134,28 @@ test("C4: param change is committed and persists after regenerate", async ({ pag
 
 // C5: Display-mode toggle (Raster / Paths / Both) updates the layer.
 test("C5: display-mode toggle saves to the layer", async ({ page, request, baseURL }) => {
-  const layerId = await openLayerEditor(request, page, baseURL!, "E2E C5");
+  await freshProject(request, baseURL!, "E2E C5");
+  const uploaded = await request.post(`${baseURL}/api/image`, {
+    multipart: {
+      file: {
+        name: "sample.png",
+        mimeType: "image/png",
+        buffer: readFileSync(join(ASSETS, "sample.png")),
+      },
+    },
+  });
+  const layerId: string = (await uploaded.json()).layer_id;
+  await gotoApp(page);
+  await page.getByRole("button", { name: "Path finding settings for sample" }).click();
 
-  // Default display mode is "pathfinding" (Paths button active).
-  // Click "Raster" to switch.
-  await page.locator(".display button", { hasText: "Raster" }).click();
+  // Imported raster layers own both representations and may choose between
+  // them. Standalone pathfinding layers show "Paths only" instead.
+  await page.locator(".display button", { hasText: "Paths" }).click();
 
   await page.waitForTimeout(300);
   const { composition } = await (await request.get(`${baseURL}/api/composition`)).json();
   const layer = composition.layers.find((l: { id: string }) => l.id === layerId);
-  expect(layer?.display_mode).toBe("raster");
+  expect(layer?.display_mode).toBe("pathfinding");
 
   // Switch to "Both".
   await page.locator(".display button", { hasText: "Both" }).click();
