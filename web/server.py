@@ -51,6 +51,8 @@ routes = Blueprint('routes', __name__)
 # ── Wide-event request logging ──────────────────────────────────────────────────
 # One `http.request` line per request, correlated to worker runs by request_id.
 # High-frequency polling routes are suppressed to keep the log signal:noise high.
+# Suppression is about volume, never visibility: a 5xx on one of these paths is
+# rare and always logged, by both _wide_event_finish and _wide_event_teardown.
 LOG = obslog.configure()
 _LOG_SUPPRESS_PATHS = {
     '/api/stream', '/api/plot/estimate', '/api/plot/job',
@@ -82,17 +84,18 @@ def _wide_event_finish(resp):
     wide = getattr(g, 'wide', None)
     if wide is not None:
         resp.headers['X-Request-Id'] = g.request_id
-        if not getattr(g, 'wide_suppress', False):
+        failed = resp.status_code >= 500
+        if failed or not getattr(g, 'wide_suppress', False):
             wide.set(method=request.method, path=request.path,
                      status=resp.status_code, len=resp.calculate_content_length())
-            wide.emit('success' if resp.status_code < 500 else 'error')
+            wide.emit('error' if failed else 'success',
+                      level=logging.ERROR if failed else logging.INFO)
     return resp
 
 
 def _wide_event_teardown(exc):
-    # Catch unhandled 500s where after_request never ran. Deliberately outside
-    # _LOG_SUPPRESS_PATHS: those paths are muted for volume, but a genuine crash
-    # on one still deserves a line.
+    # Catch unhandled 500s where after_request never ran. Like _wide_event_finish,
+    # this ignores _LOG_SUPPRESS_PATHS: a genuine crash always gets a line.
     wide = getattr(g, 'wide', None)
     if exc is None or wide is None or wide._emitted:
         return

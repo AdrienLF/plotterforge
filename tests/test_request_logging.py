@@ -55,12 +55,12 @@ def _probe_app(rule, view, config=None):
     )
 
 
+def _for(records, path):
+    return [r for r in records if getattr(r, "fields", {}).get("path") == path]
+
+
 def _errors_for(records, path):
-    return [
-        r.fields for r in records
-        if getattr(r, "fields", {}).get("path") == path
-        and r.fields.get("outcome") == "error"
-    ]
+    return [r.fields for r in _for(records, path) if r.fields.get("outcome") == "error"]
 
 
 def test_client_disconnect_from_the_event_stream_is_not_logged_as_an_error(
@@ -107,6 +107,40 @@ def test_a_real_crash_on_a_suppressed_path_is_still_logged(captured_events):
     assert len(errors) == 1
     assert errors[0]["status"] == 500
     assert errors[0]["error"] == "RuntimeError: kaboom"
+
+
+def test_a_returned_500_on_a_suppressed_path_is_logged(captured_events):
+    """Suppression is about volume, not visibility. This 500 is returned
+    normally, so after_request — not teardown — has to let it through."""
+    assert "/api/plot/estimate" in server._LOG_SUPPRESS_PATHS
+
+    app = _probe_app("/api/plot/estimate", lambda: ("upstream died", 500))
+
+    assert app.test_client().get("/api/plot/estimate").status_code == 500
+
+    errors = _errors_for(captured_events, "/api/plot/estimate")
+    assert len(errors) == 1
+    assert errors[0]["status"] == 500
+
+
+def test_a_failing_request_is_logged_at_error_level(captured_events):
+    """`outcome=error` used to be emitted at INFO, so `grep ERROR` missed it."""
+    app = _probe_app("/api/plot/estimate", lambda: ("upstream died", 500))
+
+    app.test_client().get("/api/plot/estimate")
+
+    assert [r.levelno for r in _for(captured_events, "/api/plot/estimate")] == [
+        logging.ERROR
+    ]
+
+
+def test_successful_traffic_on_a_suppressed_path_stays_quiet(captured_events):
+    """The noise filter still has to work — this is why the paths are listed."""
+    app = _probe_app("/api/plot/estimate", lambda: ("ok", 200))
+
+    assert app.test_client().get("/api/plot/estimate").status_code == 200
+
+    assert _for(captured_events, "/api/plot/estimate") == []
 
 
 def test_exception_text_names_the_type_when_there_is_no_message():
