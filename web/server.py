@@ -12,6 +12,9 @@ from flask import (
 from web.app import AppComponents, create_app
 from web import obslog
 from web.obslog import WideEvent
+from web.routes.composition import (
+    CompositionRouteDeps, create_composition_routes,
+)
 from web.routes.machine import MachineRouteDeps, create_machine_routes
 from web.routes.plotting import PlotRouteDeps, create_plot_routes
 from web.routes.projects import ProjectRouteDeps, create_project_routes
@@ -393,9 +396,6 @@ def _set_workflow_layer(svg, name, kind, source):
 def _composition_payload(project=None):
     project = project if project is not None else SESSION.project
     return project.composition.to_dict(include_svg=True)
-
-def _layer_by_id(layer_id):
-    return next((l for l in _composition().layers if l.id == layer_id), None)
 
 def _normalize_display_mode(value):
     mode = str(value or 'pathfinding')
@@ -897,150 +897,6 @@ def index():
         '`cd frontend && npm run build`.',
         status=503, mimetype='text/plain')
 
-@routes.route('/api/upload', methods=['POST'])
-def upload():
-    f = request.files.get('file')
-    if not f:
-        return jsonify(error='No file'), 400
-    if not f.filename.lower().endswith('.svg'):
-        return jsonify(error='SVG files only'), 400
-    svg = f.read().decode('utf-8', 'replace')
-    _replace_selected_composition_layer(
-        svg,
-        f.filename,
-        'svg',
-        {'filename': f.filename},
-    )
-    return jsonify(
-        name=f.filename,
-        composition=_composition_payload(),
-    )
-
-# ── Cavalry live bridge ─────────────────────────────────────────────────────────
-# At most one cavalry layer is "live" (the capture target). A new Cavalry script
-# session (new script window = new session id) may not silently overwrite an
-# existing layer: the frame is parked here until the user decides in the app —
-# continue on the existing layer, start a new one, or ignore the session.
-
-def _cavalry_layers(comp):
-    return [l for l in comp.layers if l.source.get('bridge') == 'cavalry']
-
-def _cavalry_live_layer(comp):
-    return next((l for l in _cavalry_layers(comp) if l.source.get('live')), None)
-
-def _cavalry_apply(layer, svg):
-    # Update in place: keep x/y/scale, selection, AND the user's crop/mask so a
-    # live capture stays masked/cropped across every frame. normalize_svg_to_page
-    # can nudge the layer size frame-to-frame (letterbox fit of a changing
-    # viewBox); clearing crop/mask on any size change wiped the mask every frame,
-    # so a live layer could never keep one — the plot then ran unmasked while a
-    # preview snapped during the brief masked window looked correct. Crop/mask are
-    # layer-local mm and stay meaningful as the scene animates, so preserve them.
-    layer.width, layer.height = parse_svg_size_mm(svg)
-    layer.svg = svg
-
-def _cavalry_arm(comp, layer):
-    for other in _cavalry_layers(comp):
-        other.source['live'] = other is layer
-
-@routes.route('/api/cavalry', methods=['POST'])
-def cavalry_bridge():
-    """Live bridge: Cavalry posts the current frame's SVG on scene changes.
-
-    Cheap by design — store + dirty-flag + SSE emit; the heavy recompose stays
-    deferred to plot/estimate/export like every other layer mutation.
-    """
-    raw = request.get_data(as_text=True)
-    if '<svg' not in raw:
-        return jsonify(error='Body must be an SVG document'), 400
-    comp = _composition()
-    try:
-        svg = normalize_svg_to_page(raw, comp.page)
-    except ET.ParseError as exc:
-        return jsonify(error=f'Unparseable SVG: {exc}'), 400
-    session = request.headers.get('X-Cavalry-Session') or 'unknown'
-    layer = _cavalry_live_layer(comp)
-    if layer is not None and layer.source.get('session') in (None, session):
-        # session None = layer just armed via ＋ Cavalry: adopt the first poster.
-        layer.source['session'] = session
-        _cavalry_apply(layer, svg)
-        SESSION.project.save_composition_layers()
-        _sync_current_svg_from_composition()
-        emit('cavalry', session=session)
-        return jsonify(ok=True, layer_id=layer.id)
-    # New Cavalry session (or no capture layer): park the frame (latest wins)
-    # and ask the user. Re-emit on every post so a freshly opened SPA still
-    # gets the prompt; dismissed sessions stay silent.
-    SESSION.cavalry_pending = {'session': session, 'svg': svg}
-    if session != SESSION.cavalry_dismissed:
-        target = layer or next(reversed(_cavalry_layers(comp)), None)
-        emit('cavalry_session', session=session,
-             layer_id=target.id if target else None,
-             layer_name=target.name if target else None)
-    return jsonify(pending=True), 202
-
-@routes.route('/api/cavalry/session', methods=['POST'])
-def cavalry_session():
-    """User's answer to the reconnect prompt: continue / new layer / ignore."""
-    action = (request.json or {}).get('action')
-    if action not in ('new', 'continue', 'dismiss'):
-        return jsonify(error='action must be new, continue, or dismiss'), 400
-    if SESSION.cavalry_pending is None:
-        return jsonify(error='No pending Cavalry session'), 409
-    comp = _composition()
-    session, svg = SESSION.cavalry_pending['session'], SESSION.cavalry_pending['svg']
-    if action == 'dismiss':
-        SESSION.cavalry_dismissed = session
-        SESSION.cavalry_pending = None
-        return jsonify(ok=True)
-    if action == 'new':
-        layer = comp.add_layer(
-            svg, name=f'Cavalry {len(_cavalry_layers(comp)) + 1}', kind='svg',
-            source={'bridge': 'cavalry', 'live': True, 'session': session},
-        )
-    else:  # continue
-        layer = _cavalry_live_layer(comp) or next(reversed(_cavalry_layers(comp)), None)
-        if layer is None:
-            return jsonify(error='No Cavalry layer to continue on'), 409
-        layer.source.update(live=True, session=session)
-        _cavalry_apply(layer, svg)
-    _cavalry_arm(comp, layer)
-    SESSION.cavalry_pending = None
-    SESSION.cavalry_dismissed = None
-    SESSION.project.save_composition_layers()
-    _sync_current_svg_from_composition()
-    emit('cavalry', session=layer.source.get('session'))
-    return jsonify(ok=True, layer_id=layer.id, composition=_composition_payload())
-
-@routes.route('/api/cavalry/reconnect', methods=['POST'])
-def cavalry_reconnect():
-    """Re-arm a Cavalry layer as the live capture target, even after the user
-    dismissed its session. Clears the dismissal and unbinds the session so the
-    next incoming frame (from whatever script is posting) binds to this layer;
-    if a frame is already parked, adopt it immediately."""
-    layer_id = (request.json or {}).get('layer_id')
-    comp = _composition()
-    layer = next((l for l in _cavalry_layers(comp) if l.id == layer_id), None)
-    if layer is None:
-        return jsonify(error='No such Cavalry layer'), 404
-    SESSION.cavalry_dismissed = None
-    layer.source.update(live=True, session=None)
-    _cavalry_arm(comp, layer)
-    captured = False
-    if SESSION.cavalry_pending is not None:
-        # A dismissed session may still be posting — adopt its latest frame now.
-        layer.source['session'] = SESSION.cavalry_pending['session']
-        _cavalry_apply(layer, SESSION.cavalry_pending['svg'])
-        SESSION.cavalry_pending = None
-        captured = True
-    SESSION.project.save_composition_layers()
-    _sync_current_svg_from_composition()
-    emit('cavalry', session=layer.source.get('session'))
-    # captured=True → a frame was waiting and is now live; False → armed and
-    # waiting for the next Cavalry post (nothing was buffered).
-    return jsonify(ok=True, layer_id=layer.id, captured=captured,
-                   composition=_composition_payload())
-
 plot_routes = create_plot_routes(
     PlotRouteDeps(
         session=SESSION,
@@ -1079,180 +935,6 @@ project_routes = create_project_routes(
     )
 )
 
-@routes.route('/api/composition')
-def api_composition():
-    _sync_current_svg_from_composition()
-    return jsonify(
-        composition=_composition_payload(),
-    )
-
-@routes.route('/api/composition/layers/<layer_id>', methods=['PATCH'])
-def api_composition_layer(layer_id):
-    data = request.json or {}
-    layer = _layer_by_id(layer_id)
-    if not layer:
-        return jsonify(error='Unknown layer'), 404
-    if 'name' in data:
-        layer.name = str(data['name'])
-    if 'visible' in data:
-        layer.visible = bool(data['visible'])
-    if 'x' in data:
-        layer.x = float(data['x'])
-    if 'y' in data:
-        layer.y = float(data['y'])
-    if 'scale' in data:
-        layer.scale = max(0.01, float(data['scale']))
-    if 'rotation' in data:
-        layer.rotation = float(data['rotation'] or 0) % 360.0
-    if 'crop' in data:
-        layer.crop = _validate_crop(data['crop'])
-    if 'mask' in data:
-        layer.mask = _validate_mask(data['mask'])
-    if 'region_id' in data:
-        region_id = data.get('region_id') or None
-        if region_id and SESSION.project.get_region(region_id) is None:
-            return jsonify(error='Unknown region'), 404
-        layer.region_id = region_id
-        region = SESSION.project.get_region(region_id)
-        layer.occlusion_mask = _region_occlusion_mask(region, layer) if region else None
-        _mark_layer_style_stale(layer)
-    if 'display_mode' in data:
-        try:
-            layer.display_mode = _normalize_display_mode(data.get('display_mode'))
-        except ValueError as exc:
-            return jsonify(error=str(exc)), 400
-    if 'occlude_below' in data:
-        layer.occlude_below = bool(data.get('occlude_below'))
-    if 'occlusion_mode' in data:
-        layer.occlusion_mode = 'strokes' if data.get('occlusion_mode') == 'strokes' else 'mask'
-    if 'occlusion_mask' in data:
-        layer.occlusion_mask = _validate_mask(data['occlusion_mask'])
-    if 'pathfinding_style' in data:
-        before = json.dumps(layer.pathfinding_style or {}, sort_keys=True)
-        style = _normalize_pathfinding_style(layer.pathfinding_style)
-        style.update(dict(data.get('pathfinding_style') or {}))
-        style = _normalize_pathfinding_style(style)
-        after = json.dumps(style, sort_keys=True)
-        if after != before and 'status' not in (data.get('pathfinding_style') or {}):
-            style['status'] = 'stale'
-        layer.pathfinding_style = style
-    if data.get('selected'):
-        _composition().selected_layer_id = layer.id
-    SESSION.project.save_composition_layers()
-    _sync_current_svg_from_composition()
-    return jsonify(
-        ok=True,
-        composition=_composition_payload(),
-    )
-
-
-def _validate_crop(value):
-    if not value:
-        return None
-    return {k: float(value[k]) for k in ('x', 'y', 'width', 'height')}
-
-
-def _validate_mask(value):
-    if not value:
-        return None
-    kind = value.get('type')
-    if kind == 'rect':
-        return {'type': 'rect', **{k: float(value[k]) for k in ('x', 'y', 'width', 'height')}}
-    if kind == 'ellipse':
-        return {'type': 'ellipse', **{k: float(value[k]) for k in ('cx', 'cy', 'rx', 'ry')}}
-    if kind == 'path':
-        return {'type': 'path', 'd': str(value.get('d') or '')}
-    raise ValueError(f'Unknown mask type: {kind!r}')
-
-
-@routes.route('/api/composition/layers/<layer_id>/crop-to-content', methods=['POST'])
-def api_crop_to_content(layer_id):
-    from engine.layer_clip import layer_content_bbox
-    layer = next((l for l in _composition().layers if l.id == layer_id), None)
-    if not layer:
-        return jsonify(error='Unknown layer'), 404
-    box = layer_content_bbox(layer.svg)
-    if not box:
-        return jsonify(error='Layer has no content to crop'), 400
-    x0, y0, x1, y1 = box
-    x0 = max(0.0, x0)
-    y0 = max(0.0, y0)
-    x1 = min(float(layer.width), x1)
-    y1 = min(float(layer.height), y1)
-    layer.crop = {'x': x0, 'y': y0, 'width': max(0.0, x1 - x0), 'height': max(0.0, y1 - y0)}
-    SESSION.project.save_composition_layers()
-    _sync_current_svg_from_composition()
-    return jsonify(ok=True, composition=_composition_payload())
-
-@routes.route('/api/composition/layers/<layer_id>/duplicate', methods=['POST'])
-def api_duplicate_layer(layer_id):
-    layer = _composition().duplicate_layer(layer_id)
-    if not layer:
-        return jsonify(error='Unknown layer'), 404
-    SESSION.project.save_composition_layers()
-    _sync_current_svg_from_composition()
-    return jsonify(
-        ok=True,
-        composition=_composition_payload(),
-    )
-
-@routes.route('/api/composition/new-layer', methods=['POST'])
-def api_new_layer():
-    # Clear the selection so the next generate / pathfinding / upload creates a
-    # fresh layer instead of replacing the current one.
-    _composition().selected_layer_id = None
-    SESSION.project.save_composition_layers()
-    _sync_current_svg_from_composition()
-    return jsonify(ok=True, composition=_composition_payload())
-
-@routes.route('/api/composition/add-layer', methods=['POST'])
-def api_add_layer():
-    # Create a real, selectable empty path-finding layer the size of the page.
-    # The floating Path Finding window then fills it via /pathfinding/generate.
-    data = request.json or {}
-    comp = _composition()
-    page = comp.page or {}
-    w = float(page.get('width') or 297)
-    h = float(page.get('height') or 420)
-    svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}mm" '
-        f'height="{h}mm" viewBox="0 0 {w} {h}"></svg>'
-    )
-    name = (data.get('name') or '').strip() or f'Layer {len(comp.layers) + 1}'
-    layer = comp.add_layer(svg, name, 'pathfinding', {})
-    region_id = data.get('region_id') or None
-    if region_id and SESSION.project.get_region(region_id):
-        layer.region_id = region_id
-    SESSION.project.save_composition_layers()
-    _sync_current_svg_from_composition()
-    return jsonify(ok=True, composition=_composition_payload())
-
-@routes.route('/api/composition/cavalry-layer', methods=['POST'])
-def api_add_cavalry_layer():
-    # Armed capture layer: adopts the first Cavalry session that posts. If a
-    # frame is already parked (user clicked ＋ instead of answering the
-    # reconnect prompt), bind and show it immediately.
-    comp = _composition()
-    page = comp.page or {}
-    w = float(page.get('width') or 297)
-    h = float(page.get('height') or 420)
-    svg = (
-        f'<svg xmlns="http://www.w3.org/2000/svg" width="{w}mm" '
-        f'height="{h}mm" viewBox="0 0 {w} {h}"></svg>'
-    )
-    layer = comp.add_layer(
-        svg, f'Cavalry {len(_cavalry_layers(comp)) + 1}', 'svg',
-        {'bridge': 'cavalry', 'live': True, 'session': None},
-    )
-    _cavalry_arm(comp, layer)
-    if SESSION.cavalry_pending is not None:
-        layer.source['session'] = SESSION.cavalry_pending['session']
-        _cavalry_apply(layer, SESSION.cavalry_pending['svg'])
-        SESSION.cavalry_pending = None
-    SESSION.project.save_composition_layers()
-    _sync_current_svg_from_composition()
-    return jsonify(ok=True, composition=_composition_payload())
-
 # ── composition undo ─────────────────────────────────────────────────────────
 # Per-project stack of composition snapshots taken just before destructive
 # operations (layer delete, regenerate-overwrite, generator replace). Kept in
@@ -1267,68 +949,6 @@ def _push_undo(label):
         del stack[:-_UNDO_MAX]
     except Exception:   # snapshots are best-effort; never block the operation
         pass
-
-@routes.route('/api/composition/undo', methods=['POST'])
-def api_composition_undo():
-    stack = SESSION.undo_stacks.get(SESSION.project.id) or []
-    if not stack:
-        return jsonify(error='Nothing to undo'), 400
-    snap = stack.pop()
-    SESSION.project.composition = Composition.from_dict(snap['composition'])
-    SESSION.project.save_composition_layers()
-    _sync_current_svg_from_composition()
-    return jsonify(ok=True, undone=snap['label'], composition=_composition_payload())
-
-@routes.route('/api/composition/layers/<layer_id>', methods=['DELETE'])
-def api_delete_layer(layer_id):
-    layer = next((l for l in _composition().layers if l.id == layer_id), None)
-    if layer is not None:
-        _push_undo(f'delete “{layer.name}”')
-    if not _composition().delete_layer(layer_id):
-        return jsonify(error='Unknown layer'), 404
-    SESSION.project.save_composition_layers()
-    _sync_current_svg_from_composition()
-    return jsonify(
-        ok=True,
-        composition=_composition_payload(),
-    )
-
-@routes.route('/api/composition/layers/<layer_id>/move', methods=['POST'])
-def api_move_layer(layer_id):
-    direction = int((request.json or {}).get('direction', 0))
-    if not _composition().move_layer(layer_id, direction):
-        return jsonify(error='Cannot move layer'), 400
-    SESSION.project.save_composition_layers()
-    _sync_current_svg_from_composition()
-    return jsonify(
-        ok=True,
-        composition=_composition_payload(),
-    )
-
-@routes.route('/api/composition/layers/<layer_id>/raster')
-def api_composition_layer_raster(layer_id):
-    layer = _layer_by_id(layer_id)
-    if not layer:
-        return jsonify(error='Unknown layer'), 404
-    if layer.kind == 'raster' and layer.image_path:
-        # Raster layers own their image: serve it raw (uncropped); the layer
-        # transform positions it in the viewport.
-        path = SESSION.project.dir / layer.image_path
-        if not path.exists():
-            return jsonify(error='Layer image missing'), 404
-        return send_file(path)
-    region_id = layer.region_id or (layer.source or {}).get('region_id')
-    image = SESSION.project.open_region_image(region_id) if region_id else SESSION.project.open_image()
-    if image is None:
-        return jsonify(error='No region image available'), 404
-    # Match what pathfinding analysed (area.prepare_image), so the displayed
-    # raster lines up with the generated paths instead of being stretched to a
-    # different aspect ratio. ponytail: reuses prepare_image, no separate path.
-    image = SESSION.project.area.prepare_image(image)
-    buf = io.BytesIO()
-    image.convert('RGBA').save(buf, format='PNG')
-    buf.seek(0)
-    return send_file(buf, mimetype='image/png')
 
 def _layer_drawing_area(layer, project=None):
     """A synthetic DrawingArea matching a raster layer's own content size, so a
@@ -1483,96 +1103,33 @@ def _generate_pathfinding_for_layer(layer, data, wide=None, project=None):
     }
     return drawing, None
 
-@routes.route('/api/composition/layers/<layer_id>/pathfinding/generate', methods=['POST'])
-def api_composition_layer_pathfinding_generate(layer_id):
-    data = request.json or {}
-    w = WideEvent('worker.pathfinding', g.request_id)
-    w.set(layer_id=layer_id)
-    # Registering the operation makes this run visible to
-    # _project_transition_blocked, which previously only saw background threads
-    # and so happily switched projects out from under a multi-minute generate.
-    with track_operation() as project:
-        # Resolve the layer only after capturing and registering the project.
-        # Looking it up first left a small but real window where the layer came
-        # from the old project and track_operation captured the new one.
-        layer = next(
-            (item for item in project.composition.layers if item.id == layer_id),
-            None,
-        )
-        if layer is None:
-            return jsonify(error='Unknown layer'), 404
-        try:
-            drawing, error = _generate_pathfinding_for_layer(
-                layer, data, wide=w, project=project)
-        except Exception as exc:
-            # Never surface a blank error — some exceptions stringify to "".
-            message = str(exc) or f'{type(exc).__name__} during path finding'
-            style = _normalize_pathfinding_style(layer.pathfinding_style)
-            style['status'] = 'error'
-            style['error'] = message
-            layer.pathfinding_style = style
-            _save_layers_if_current(project)
-            w.emit('error', level=logging.ERROR, error=message)
-            return jsonify(
-                error=message,
-                composition=_composition_payload(project),
-            ), 500
-        if error:
-            message, status = error
-            style = _normalize_pathfinding_style(layer.pathfinding_style)
-            style['status'] = 'error'
-            style['error'] = message
-            layer.pathfinding_style = style
-            # Keep the last good SVG in place: a missing custom PFM prevents
-            # regeneration, but it must not destroy artwork already cached in the
-            # project. Persist only the error state so the UI can explain why Apply
-            # failed while continuing to preview/export the existing layer.
-            _save_layers_if_current(project)
-            w.emit('error', level=logging.WARNING, error=message)
-            return jsonify(
-                error=message,
-                composition=_composition_payload(project),
-            ), status
-        if operation_project_changed(project):
-            # The guard should have refused the switch, but if one slipped
-            # through, discard rather than write this layer into another
-            # project's directory.
-            w.emit('error', level=logging.WARNING, error='project changed mid-generate')
-            return jsonify(error='Project changed while generating; result discarded',
-                           composition=_composition_payload(project)), 409
-        SESSION.drawing = drawing
-        project.save_composition_layers()
-        _sync_current_svg_from_composition()
+# ── Composition ─────────────────────────────────────────────────────────────
+# Wired here rather than beside the other blueprints because it closes over
+# _generate_pathfinding_for_layer, which is defined just above and moves out of
+# this module next.
 
-        # Per-run stats (shape totals + per-pen counts) used to drive the Pens
-        # panel usage % and the status bar. Keep response construction inside
-        # the operation too, so it cannot accidentally return the next
-        # project's composition after releasing the transition guard.
-        stats = None
-        try:
-            per_pen = [
-                {'name': item.pen.name, 'colour': item.pen.colour,
-                 'count': item.count()}
-                for item in drawing.layers
-                if item.count()
-            ]
-            try:
-                length_mm = round(svg_io.estimate_path_length_mm(drawing))
-            except Exception:
-                length_mm = 0
-            stats = {
-                'total': drawing.total(),
-                'length_mm': length_mm,
-                'backend': accel.backend_name(),
-                'per_pen': per_pen,
-            }
-        except Exception:
-            pass
-        w.emit('success')
-        payload = {'ok': True, 'composition': _composition_payload(project)}
-        if stats is not None:
-            payload['stats'] = stats
-        return jsonify(**payload)
+composition_routes = create_composition_routes(
+    CompositionRouteDeps(
+        session=SESSION,
+        composition_payload=_composition_payload,
+        mark_composition_dirty=_sync_current_svg_from_composition,
+        replace_selected_layer=_replace_selected_composition_layer,
+        push_undo=_push_undo,
+        emit=emit,
+        normalize_display_mode=_normalize_display_mode,
+        normalize_pathfinding_style=_normalize_pathfinding_style,
+        mark_style_stale=_mark_layer_style_stale,
+        region_occlusion_mask=_region_occlusion_mask,
+        # Resolved through this module at request time, like open_serial above:
+        # the generate run is what tests stub out, and it is the piece moving to
+        # its own service next.
+        generate_pathfinding=lambda *args, **kwargs:
+            _generate_pathfinding_for_layer(*args, **kwargs),
+        track_operation=track_operation,
+        operation_project_changed=operation_project_changed,
+        save_layers_if_current=_save_layers_if_current,
+    )
+)
 
 machine_routes = create_machine_routes(
     MachineRouteDeps(
@@ -2383,7 +1940,8 @@ def api_export_cancel():
 
 # Backwards-compatible import surface for tests and ``python -m web.server``.
 # New WSGI integrations should import ``web.app:create_app`` directly.
-blueprints = (routes, project_routes, machine_routes, plot_routes)
+blueprints = (routes, project_routes, composition_routes, machine_routes,
+              plot_routes)
 app_components = AppComponents(
     blueprints=blueprints,
     before_request=_wide_event_start,

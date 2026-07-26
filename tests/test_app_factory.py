@@ -30,6 +30,38 @@ def test_factory_registers_the_complete_compatibility_route_surface():
     }
 
 
+def test_composition_surface_is_served_by_its_own_blueprint():
+    """Extraction must move endpoints, not fork them.
+
+    A route left behind in the ``routes`` catch-all still answers, so a lost URL
+    is invisible until the browser hits it — check ownership, not just presence.
+    """
+    created = create_app({"TESTING": True})
+    owners = {
+        rule.rule: rule.endpoint.split(".", 1)[0]
+        for rule in created.url_map.iter_rules()
+    }
+
+    for path in (
+        "/api/upload",
+        "/api/cavalry",
+        "/api/cavalry/session",
+        "/api/cavalry/reconnect",
+        "/api/composition",
+        "/api/composition/new-layer",
+        "/api/composition/add-layer",
+        "/api/composition/cavalry-layer",
+        "/api/composition/undo",
+        "/api/composition/layers/<layer_id>",
+        "/api/composition/layers/<layer_id>/crop-to-content",
+        "/api/composition/layers/<layer_id>/duplicate",
+        "/api/composition/layers/<layer_id>/move",
+        "/api/composition/layers/<layer_id>/raster",
+        "/api/composition/layers/<layer_id>/pathfinding/generate",
+    ):
+        assert owners.get(path) == "composition", path
+
+
 def test_blueprint_request_hooks_run_on_factory_app():
     created = create_app({"TESTING": True})
     response = created.test_client().get("/favicon.ico")
