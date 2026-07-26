@@ -911,7 +911,7 @@ def _generate_worker(gid, params, seed, request_id=None):
             svg,
             gen['name'],
             'generate',
-            {'generator_id': gid, 'params': vals},
+            {'generator_id': gid, 'params': vals, 'generated': True},
         )
         length_mm = round(svg_io.lines_length_mm(drawn))
         emit('proc', state='done',

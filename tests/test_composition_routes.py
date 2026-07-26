@@ -346,6 +346,51 @@ class MutationPersistenceTest(unittest.TestCase):
         self.assertEqual((layer.width, layer.height),
                          (page["width"], page["height"]))
 
+    def test_add_generator_layer_creates_a_selected_page_sized_blank(self):
+        self.h.settle()
+
+        response = self.h.client.post(
+            "/api/composition/generator-layer",
+            json={
+                "generator_id": "spokes_and_circles",
+                "params": {"page_width": "40"},
+            },
+        )
+
+        self._assert_committed(response)
+        layer, = self.h.session.project.composition.layers
+        page = self.h.session.project.composition.page
+        self.assertEqual(layer.kind, "generate")
+        self.assertEqual(layer.name, "Spokes & Circles")
+        self.assertEqual((layer.width, layer.height),
+                         (page["width"], page["height"]))
+        self.assertEqual(
+            self.h.session.project.composition.selected_layer_id,
+            layer.id,
+        )
+        self.assertEqual(layer.source["generator_id"], "spokes_and_circles")
+        self.assertEqual(layer.source["params"]["page_width"], 40.0)
+        self.assertFalse(layer.source["generated"])
+        self.assertEqual(layer.image_path, "")
+        self.assertNotRegex(
+            layer.svg,
+            r"<(?:path|line|polyline|polygon|circle|ellipse|rect)\b",
+        )
+
+    def test_add_generator_layer_rejects_unknown_generator_without_mutation(self):
+        self.h.settle()
+
+        response = self.h.client.post(
+            "/api/composition/generator-layer",
+            json={"generator_id": "not-installed"},
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.get_json()["error"], "Unknown generator")
+        self.assertEqual(self.h.session.project.composition.layers, [])
+        self.assertEqual(self.h.session.project.saves, 0)
+        self.assertFalse(self.h.session.dirty)
+
     def test_crop_to_content_reports_an_empty_layer(self):
         blank = self.h.session.project.composition.add_layer(
             '<svg xmlns="http://www.w3.org/2000/svg" width="10mm" height="10mm" '

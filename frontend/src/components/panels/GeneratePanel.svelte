@@ -81,9 +81,16 @@
       ? studio.composition.layers.find((l) => l.id === studio.composition.selected_layer_id) ?? null
       : null,
   );
+  function hasGeneratedArtwork() {
+    if (genTarget?.kind !== "generate") return false;
+    if (genTarget.source?.generated === false) return false;
+    return /<(?:path|line|polyline|polygon|circle|ellipse|rect)\b/i.test(
+      genTarget.svg ?? "",
+    );
+  }
   let confirmOverwrite = $state(false);
   function onGenerate() {
-    if (genTarget?.kind === "generate") confirmOverwrite = true;
+    if (hasGeneratedArtwork()) confirmOverwrite = true;
     else void api.generate();
   }
   async function generateNewLayer() {

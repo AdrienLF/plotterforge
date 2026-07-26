@@ -59,6 +59,7 @@ class CompositionPage(TypedDict):
 
 class LayerSource(TypedDict):
     generator_id: NotRequired[str]
+    generated: NotRequired[bool]
     params: NotRequired[dict[str, Any]]
     pfm_id: NotRequired[str]
     bridge: NotRequired[str]

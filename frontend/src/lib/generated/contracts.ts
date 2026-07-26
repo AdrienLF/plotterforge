@@ -51,6 +51,7 @@ export interface CompositionPage {
 
 export interface LayerSource {
   generator_id?: string;
+  generated?: boolean;
   params?: Record<string, any>;
   pfm_id?: string;
   bridge?: string;

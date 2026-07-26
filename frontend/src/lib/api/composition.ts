@@ -104,6 +104,21 @@ export async function newLayer() {
   return j;
 }
 
+// Create a concrete, selected generator layer before it has any linework.
+// Its source metadata makes the generator editor restorable immediately.
+export async function addGeneratorLayer() {
+  const j = await jpost<CompositionPayload>(
+    "/api/composition/generator-layer",
+    {
+      generator_id: studio.generatorId,
+      params: studio.genParams,
+    },
+  );
+  applyComposition(j);
+  await refreshEstimate(true);
+  return j;
+}
+
 // Create a concrete, selectable empty path-finding layer (Photoshop-style
 // "new layer" you then apply an algorithm to via the Path Finding window).
 export async function addPathfindingLayer(region_id?: string | null) {

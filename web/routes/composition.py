@@ -29,6 +29,8 @@ from engine import accel, svg_io
 from engine.composition import (
     Composition, normalize_svg_to_page, parse_svg_size_mm,
 )
+from engine.generate import GENERATORS, get_generator
+from engine.params import validate as validate_params
 from web import layers
 from web.contracts import Composition as CompositionContract
 from web.obslog import WideEvent
@@ -466,6 +468,40 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
             layer.source['raster_source_layer_id'] = source_layer.id
         if region:
             layer.region_id = region_id
+        commit()
+        return jsonify(ok=True, composition=deps.composition_payload())
+
+    @routes.route('/api/composition/generator-layer', methods=['POST'])
+    def api_add_generator_layer():
+        """Create the generator workflow's concrete, still-empty target layer."""
+        data = request.json or {}
+        generator_id = str(data.get('generator_id') or '')
+        if generator_id not in GENERATORS:
+            return jsonify(error='Unknown generator'), 400
+        raw_params = data.get('params')
+        if not isinstance(raw_params, dict):
+            raw_params = {}
+        generator = get_generator(generator_id)
+        normalizer = generator.get('normalize')
+        params = (
+            normalizer(raw_params)
+            if normalizer else validate_params(generator['params'], raw_params)
+        )
+        name = (
+            str(data.get('name') or '').strip()
+            or str(generator['name'])
+        )
+        comp = composition()
+        comp.add_layer(
+            _blank_page_svg(comp),
+            name,
+            'generate',
+            {
+                'generator_id': generator_id,
+                'params': params,
+                'generated': False,
+            },
+        )
         commit()
         return jsonify(ok=True, composition=deps.composition_payload())
 

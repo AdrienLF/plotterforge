@@ -13,8 +13,8 @@ import {
 import { readFileSync } from "fs";
 import { join } from "path";
 
-// E1: "＋ Generator" button navigates to the Generate step.
-test("E1: ＋ Generator button navigates to the Generate step", async ({ page, request, baseURL }) => {
+// E1: "＋ Generator" creates a real blank generator target and opens its editor.
+test("E1: ＋ Generator creates an empty layer with generator settings", async ({ page, request, baseURL }) => {
   await freshProject(request, baseURL!, "E2E E1");
   await gotoApp(page);
 
@@ -24,6 +24,42 @@ test("E1: ＋ Generator button navigates to the Generate step", async ({ page, r
   await expect(page.getByRole("tab", { name: "Generate" })).toHaveAttribute("aria-selected", "true");
   // The GeneratePanel mounts — the generator select is the entry point.
   await expect(page.locator(".gen-select")).toBeVisible({ timeout: 5_000 });
+  const composition = await waitForComposition(
+    request,
+    baseURL!,
+    (candidate) =>
+      candidate.layers.length === 1 &&
+      candidate.layers[0]?.kind === "generate",
+    "wait for the empty generator layer",
+  );
+  const layer = composition.layers[0];
+  expect(composition.selected_layer_id).toBe(layer.id);
+  expect(layer.source.generator_id).toBe("spokes_and_circles");
+  expect(layer.source.generated).toBe(false);
+  expect(layer.image_path).toBe("");
+  expect(layer.svg).not.toMatch(DRAWING_SHAPE);
+  await expect(
+    page.getByRole("button", { name: `Generator settings for ${layer.name}` }),
+  ).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: `Path finding settings for ${layer.name}` }),
+  ).toHaveCount(0);
+  await expect(page.locator(".layer .algo")).toContainText("Spokes & Circles");
+  await expect(page.locator(".layer .algo")).toContainText("empty");
+
+  // The workflow-specific control returns to Generate and restores this
+  // layer's generator settings; it never opens the path-finding dialog.
+  await page.getByRole("tab", { name: "Compose" }).click();
+  await page.getByRole(
+    "button",
+    { name: `Generator settings for ${layer.name}` },
+  ).click();
+  await expect(page.getByRole("tab", { name: "Generate" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(page.locator(".gen-select")).toHaveValue("spokes_and_circles");
+  await expect(page.getByRole("dialog", { name: "Path finding" })).toHaveCount(0);
 });
 
 // E2: the default generator (spokes_and_circles) generates on explicit request.

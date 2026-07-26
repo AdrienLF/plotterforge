@@ -38,6 +38,7 @@ export const api = {
   clearMask: composition.clearMask,
   selectLayer: composition.selectLayer,
   newLayer: composition.newLayer,
+  addGeneratorLayer: composition.addGeneratorLayer,
   addPathfindingLayer: composition.addPathfindingLayer,
   addCavalryLayer: composition.addCavalryLayer,
   cavalrySession: composition.cavalrySession,

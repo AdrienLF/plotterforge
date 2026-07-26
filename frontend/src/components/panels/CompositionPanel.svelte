@@ -8,12 +8,33 @@
 
   const layersTopFirst = $derived([...studio.composition.layers].reverse());
 
-  // Which path-finding algorithm (if any) is baked into a layer, and its status.
-  function appliedAlgo(layer: CompositionLayerT) {
+  // Describe the workflow that owns this layer instead of labelling every kind
+  // as path finding. Empty generator layers already have a generator identity,
+  // even though they deliberately have no linework yet.
+  function layerWorkflow(layer: CompositionLayerT) {
+    if (layer.kind === "generate") {
+      const generatorId = layer.source?.generator_id ?? "";
+      const name = studio.generators.find((g) => g.id === generatorId)?.name
+        || generatorId
+        || "Generator";
+      return {
+        name: `✦ ${name}`,
+        status: layer.source?.generated === false ? "empty" : "",
+      };
+    }
     const pid = layer.pathfinding_style?.pfm_id;
     const hasEffect = layer.kind === "pathfinding" && !!pid && !!layer.source?.pfm_id;
     const name = studio.pfms.find((p) => p.id === pid)?.name ?? pid ?? "";
-    return { name: hasEffect ? name : "", status: layer.pathfinding_style?.status ?? "" };
+    if (hasEffect) {
+      return { name, status: layer.pathfinding_style?.status ?? "" };
+    }
+    if (layer.kind === "raster" || layer.kind === "pathfinding") {
+      return { name: "no path finding", status: "" };
+    }
+    if (layer.source?.bridge === "cavalry") {
+      return { name: "Cavalry", status: "" };
+    }
+    return { name: "Vector artwork", status: "" };
   }
   const selectedBounds = $derived(
     studio.selectedLayer ? effectiveBounds(studio.selectedLayer) : null,
@@ -110,9 +131,10 @@
     await api.patchLayer(id, { occlude_below });
   }
 
-  // Start a fresh layer: clear the target and jump to Generate to fill it.
+  // Start a fresh, selected generator layer and open its settings.
   async function addLayer() {
-    await api.newLayer();
+    await api.addGeneratorLayer();
+    studio.layerStyleOpen = false;
     studio.step = "generate";
   }
 
@@ -129,6 +151,14 @@
     await api.selectLayer(id);
     studio.layerStyleOpen = true;
     void api.loadLayerStyleSchema(studio.selectedLayer?.pathfinding_style?.pfm_id || studio.pfmId);
+  }
+
+  // Generator settings live in the Generate step, not in the path-finding
+  // floating panel. selectLayer restores the layer's generator and parameters.
+  async function openGenerator(id: string) {
+    studio.layerStyleOpen = false;
+    await api.selectLayer(id);
+    studio.step = "generate";
   }
 
   function setTool(mode: "rect" | "ellipse" | "pen") {
@@ -158,7 +188,7 @@
   {#if studio.composition.layers.length}
     <div class="layers">
       {#each layersTopFirst as layer (layer.id)}
-        {@const algo = appliedAlgo(layer)}
+        {@const workflow = layerWorkflow(layer)}
         <div
           class="layer"
           class:active={layer.id === studio.composition.selected_layer_id}
@@ -179,11 +209,7 @@
             </span>
             <em>{Math.round(effectiveBounds(layer).width)} x {Math.round(effectiveBounds(layer).height)} mm</em>
             <em class="algo">
-              {#if algo.name}
-                ⤷ {algo.name}<i class:dirty={algo.status === "stale"}>{algo.status}</i>
-              {:else}
-                ⤷ no path finding
-              {/if}
+              ⤷ {workflow.name}<i class:dirty={workflow.status === "stale"}>{workflow.status}</i>
             </em>
           </button>
           <input
@@ -193,12 +219,21 @@
             onchange={(e) => rename(layer.id, (e.target as HTMLInputElement).value)}
           />
           <div class="actions">
-            <button
-              class="settings"
-              title="Path finding settings"
-              aria-label={`Path finding settings for ${layer.name}`}
-              onclick={() => openStyle(layer.id)}
-            >⚙</button>
+            {#if layer.kind === "generate"}
+              <button
+                class="settings"
+                title="Generator settings"
+                aria-label={`Generator settings for ${layer.name}`}
+                onclick={() => openGenerator(layer.id)}
+              >✦</button>
+            {:else if layer.kind === "raster" || layer.kind === "pathfinding"}
+              <button
+                class="settings"
+                title="Path finding settings"
+                aria-label={`Path finding settings for ${layer.name}`}
+                onclick={() => openStyle(layer.id)}
+              >⚙</button>
+            {/if}
             {#if layer.source?.bridge === "cavalry"}
               <button title="Reconnect to live Cavalry (rebind this layer to the running script)" aria-label={`Reconnect ${layer.name} to live Cavalry`} onclick={() => api.cavalryReconnect(layer.id)}>⟳</button>
             {/if}
