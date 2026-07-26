@@ -171,6 +171,10 @@
       sourceLayerId,
       matchingRegionId(sourceLayerId),
     );
+    finishPathfindingLayerCreation();
+  }
+
+  function finishPathfindingLayerCreation() {
     rasterSourceDialogOpen = false;
     const id = studio.composition.selected_layer_id;
     studio.layerStyleOpen = true;
@@ -205,15 +209,21 @@
     rasterSourceBusy = true;
     let imported = false;
     try {
-      const payload = await api.uploadImage(file);
+      // This upload is the new path-finding layer. Do not first add a raster
+      // layer and then clone it: one chooser action must create one layer.
+      const payload = await api.uploadImage(file, {
+        layerKind: "pathfinding",
+      });
       imported = true;
-      const sourceLayerId =
-        payload?.layer_id ?? studio.composition.selected_layer_id;
-      if (!sourceLayerId) throw new Error("Imported raster layer is missing");
-      await createPathfindingLayer(sourceLayerId);
+      const layerId = payload?.layer_id ?? studio.composition.selected_layer_id;
+      const layer = studio.composition.layers.find(({ id }) => id === layerId);
+      if (!layerId || layer?.kind !== "pathfinding") {
+        throw new Error("Imported path-finding layer is missing");
+      }
+      finishPathfindingLayerCreation();
     } catch (error) {
       // uploadImage already reports image decoding/upload failures. Errors
-      // after a successful import belong to path-finding layer creation.
+      // after a successful import belong to path-finding layer setup.
       if (imported) reportError("Create path-finding layer", error);
     } finally {
       rasterSourceBusy = false;

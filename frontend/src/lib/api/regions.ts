@@ -177,11 +177,15 @@ export async function renameFieldMask(id: string, name: string) {
   );
 }
 
-export async function uploadImage(file: File) {
+export async function uploadImage(
+  file: File,
+  options: { layerKind?: "raster" | "pathfinding" } = {},
+) {
   studio.status = `Loading ${file.name}…`;
   try {
     const fd = new FormData();
     fd.append("file", file);
+    if (options.layerKind) fd.append("layer_kind", options.layerKind);
     const r = await fetch("/api/image", { method: "POST", body: fd });
     const j = (await r.json()) as {
       image_url?: string;
@@ -201,7 +205,8 @@ export async function uploadImage(file: File) {
     studio.regions = [];
     studio.selectedRegionId = null;
     clearRegionDraft();
-    // The import also created a raster layer, fitted into the drawing area.
+    // The import also created its requested image-owning layer, fitted into
+    // the drawing area (a regular raster by default, or path finding).
     if (j.composition) applyComposition({ composition: j.composition });
     studio.status = "Ready";
     pushLog(`Loaded image ${j.name} (${j.width}×${j.height})`);

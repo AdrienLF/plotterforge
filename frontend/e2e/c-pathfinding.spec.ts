@@ -37,13 +37,22 @@ test("C1: add path finding asks for a raster when the document has none", async 
   ).toEqual([]);
 });
 
-test("C1b: importing from the no-raster prompt creates an owned source and path-finding layer", async ({
+test("C1b: importing from the no-raster prompt creates exactly one owned path-finding layer", async ({
   page,
   request,
   baseURL,
 }) => {
   await freshProject(request, baseURL!, "E2E C1 import raster");
   await gotoApp(page);
+  let cloneRequests = 0;
+  page.on("request", (candidate) => {
+    if (
+      candidate.method() === "POST" &&
+      candidate.url().endsWith("/api/composition/add-layer")
+    ) {
+      cloneRequests += 1;
+    }
+  });
 
   await page.getByRole("button", { name: "＋ Path finding" }).click();
   const [chooser] = await Promise.all([
@@ -59,16 +68,32 @@ test("C1b: importing from the no-raster prompt creates an owned source and path-
     request,
     baseURL!,
     (candidate) =>
-      candidate.layers.length === 2 &&
+      candidate.layers.length === 1 &&
       candidate.layers.at(-1)?.kind === "pathfinding",
-    "wait for imported raster and its path-finding layer",
+    "wait for the imported path-finding layer",
   );
-  const raster = composition.layers[0];
-  const pathfinding = composition.layers[1];
-  expect(raster.kind).toBe("raster");
-  expect(pathfinding.source.raster_source_layer_id).toBe(raster.id);
-  expect(pathfinding.image_path).not.toBe(raster.image_path);
-  expect(pathfinding.image_path).not.toBe("");
+  const [pathfinding] = composition.layers;
+  expect(pathfinding.source.raster_source_layer_id).toBe(pathfinding.id);
+  expect(pathfinding.image_path).toContain(pathfinding.id);
+  expect(pathfinding.display_mode).toBe("pathfinding");
+  await expect(page.locator(".layer")).toHaveCount(1);
+  await expect(page.locator(".layer", { hasText: "sample" })).toHaveCount(1);
+  expect(cloneRequests, "a direct import must not create a second clone").toBe(0);
+
+  // Applying path finding updates that same layer; it must not introduce a
+  // delayed duplicate after the dialog has already closed.
+  await page.getByRole("button", { name: "Apply / Regenerate" }).click();
+  const generated = await waitForComposition(
+    request,
+    baseURL!,
+    (candidate) =>
+      candidate.layers.length === 1 &&
+      /<(path|circle|line)\b/.test(candidate.layers[0]?.svg ?? ""),
+    "wait for generation to update the single imported layer",
+    60_000,
+  );
+  expect(generated.layers[0].id).toBe(pathfinding.id);
+  await expect(page.locator(".layer")).toHaveCount(1);
 });
 
 test("C1c: existing rasters are listed and the chosen layer is cloned", async ({
@@ -103,13 +128,23 @@ test("C1c: existing rasters are listed and the chosen layer is cloned", async ({
   const composition = await waitForComposition(
     request,
     baseURL!,
-    (candidate) => candidate.layers.length === 3,
-    "wait for layer cloned from the chosen raster",
+    (candidate) => {
+      const created = candidate.layers.at(-1);
+      return (
+        candidate.layers.length === 3 &&
+        created?.kind === "pathfinding" &&
+        created.source.raster_source_layer_id === firstId
+      );
+    },
+    "wait for layer cloned from the explicitly chosen raster",
   );
   const pathfinding = composition.layers.at(-1)!;
   expect(pathfinding.kind).toBe("pathfinding");
   expect(pathfinding.source.raster_source_layer_id).toBe(firstId);
   expect(pathfinding.source.raster_source_layer_id).not.toBe(secondId);
+  expect(pathfinding.image_path).not.toBe(
+    composition.layers.find(({ id }) => id === firstId)?.image_path,
+  );
 });
 
 test("C1d: an existing-raster prompt can import a new raster instead", async ({
@@ -141,15 +176,15 @@ test("C1d: an existing-raster prompt can import a new raster instead", async ({
     request,
     baseURL!,
     (candidate) =>
-      candidate.layers.length === 3 &&
+      candidate.layers.length === 2 &&
       candidate.layers.at(-1)?.kind === "pathfinding",
-    "wait for newly imported source and path-finding layer",
+    "wait for one newly imported path-finding layer",
   );
-  const imported = composition.layers[1];
-  const pathfinding = composition.layers[2];
-  expect(imported.kind).toBe("raster");
-  expect(imported.id).not.toBe(existingId);
-  expect(pathfinding.source.raster_source_layer_id).toBe(imported.id);
+  const pathfinding = composition.layers[1];
+  expect(pathfinding.id).not.toBe(existingId);
+  expect(pathfinding.source.raster_source_layer_id).toBe(pathfinding.id);
+  expect(composition.layers.filter((layer) => layer.kind === "pathfinding")).toHaveLength(1);
+  await expect(page.locator(".layer")).toHaveCount(2);
 });
 
 // C3: switching the PFM dropdown reloads the param schema without losing the layer.
