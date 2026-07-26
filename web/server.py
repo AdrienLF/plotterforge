@@ -1,11 +1,10 @@
-import os, json, threading, queue, time, tempfile, re, io, math, uuid, pickle, hashlib, logging, shutil
+import os, json, threading, queue, time, tempfile, io, math, pickle, hashlib, logging
 import contextlib, itertools
 from pathlib import Path
 
 import serial
 from flask import (
-    Blueprint, current_app, request, jsonify, Response,
-    send_file, send_from_directory, g,
+    Blueprint, request, jsonify, Response, send_file, send_from_directory, g,
 )
 
 from web.app import AppComponents, create_app
@@ -14,6 +13,7 @@ from web.obslog import WideEvent, params_summary
 from web.routes.composition import (
     CompositionRouteDeps, create_composition_routes,
 )
+from web.routes.libraries import LibraryRouteDeps, create_library_routes
 from web.routes.machine import MachineRouteDeps, create_machine_routes
 from web.routes.plotting import PlotRouteDeps, create_plot_routes
 from web.routes.projects import ProjectRouteDeps, create_project_routes
@@ -34,17 +34,8 @@ from engine.params import schema_json, validate
 from engine.pfm import REGISTRY, get as get_pfm, list_pfms
 from engine.pfm.tessellation import replace_tessellation_pattern
 from engine.pfm.shape_dither import replace_shape_pfm
-from engine.shape_library import (
-    MAX_STATES as SHAPE_MAX_STATES,
-    ShapeLibrary,
-    ShapeValidationError,
-)
-from engine.tessellation_library import (
-    MAX_SVG_BYTES,
-    MAX_TOTAL_BYTES,
-    PatternValidationError,
-    TessellationLibrary,
-)
+from engine.shape_library import ShapeLibrary
+from engine.tessellation_library import TessellationLibrary
 from engine.generate import GENERATORS, get_generator, list_generators
 from engine.genframe import apply_framework
 from engine.composition import (
@@ -201,7 +192,6 @@ _process_thread = None
 # can be validated and installed atomically before it enters PFM discovery.
 _tessellation_library = TessellationLibrary(project_mod.WORKSPACE / 'tessellations')
 _tessellation_session_root = project_mod.WORKSPACE / 'tessellation-imports'
-_TESSELLATION_SESSION_TTL = 60 * 60
 
 for _custom_tessellation in _tessellation_library.load_all():
     try:
@@ -913,229 +903,17 @@ segmentation_routes = create_segmentation_routes(
     )
 )
 
-
-def _import_session_dir(root, session_id):
-    """Return a live import session directory, removing expired sessions."""
-    if not re.fullmatch(r'[0-9a-f]{32}', session_id or ''):
-        return None
-    path = root / session_id
-    if not path.is_dir():
-        return None
-    try:
-        created_at = float((path / 'created_at').read_text('utf-8'))
-    except (OSError, ValueError):
-        shutil.rmtree(path, ignore_errors=True)
-        return None
-    if time.time() - created_at > _TESSELLATION_SESSION_TTL:
-        shutil.rmtree(path, ignore_errors=True)
-        return None
-    return path
-
-
-def _tessellation_session_dir(session_id):
-    return _import_session_dir(_tessellation_session_root, session_id)
-
-
-def _create_import_session(root, manifest):
-    root.mkdir(parents=True, exist_ok=True)
-    session_id = uuid.uuid4().hex
-    session_dir = root / session_id
-    session_dir.mkdir()
-    (session_dir / 'manifest.json').write_text(
-        json.dumps(manifest, separators=(',', ':')), encoding='utf-8')
-    (session_dir / 'created_at').write_text(str(time.time()), encoding='utf-8')
-    return session_id
-
-
-def _store_session_state(session_dir, index):
-    """Persist one posted SVG state into a session dir. Returns an error
-    response tuple, or None on success."""
-    payload = request.get_data(cache=False)
-    if len(payload) > MAX_SVG_BYTES:
-        return jsonify(error=f'State exceeds {MAX_SVG_BYTES} bytes'), 413
-    aggregate_size = sum(
-        path.stat().st_size for path in session_dir.glob('state-*.svg'))
-    if aggregate_size + len(payload) > MAX_TOTAL_BYTES:
-        return jsonify(error=f'Package exceeds {MAX_TOTAL_BYTES} total bytes'), 413
-    state_path = session_dir / f'state-{index:02d}.svg'
-    try:
-        with state_path.open('xb') as handle:
-            handle.write(payload)
-    except FileExistsError:
-        return jsonify(error=f'State {index} has already been uploaded'), 409
-    return None
-
-
-@routes.route('/api/tessellations/sessions', methods=['POST'])
-def api_tessellation_session_create():
-    manifest = request.get_json(silent=True)
-    if not isinstance(manifest, dict):
-        return jsonify(error='Manifest must be a JSON object'), 400
-    return jsonify(session_id=_create_import_session(_tessellation_session_root,
-                                                     manifest))
-
-
-@routes.route('/api/tessellations/sessions/<session_id>/states/<int:index>',
-           methods=['POST'])
-def api_tessellation_session_state(session_id, index):
-    if index < 0 or index >= 32:
-        return jsonify(error='State index must be between 0 and 31'), 400
-    session_dir = _tessellation_session_dir(session_id)
-    if session_dir is None:
-        return jsonify(error='Unknown or expired tessellation session'), 404
-    error = _store_session_state(session_dir, index)
-    if error is not None:
-        return error
-    return jsonify(ok=True, index=index)
-
-
-@routes.route('/api/tessellations/sessions/<session_id>/finalize', methods=['POST'])
-def api_tessellation_session_finalize(session_id):
-    session_dir = _tessellation_session_dir(session_id)
-    if session_dir is None:
-        return jsonify(error='Unknown or expired tessellation session'), 404
-    state_paths = [session_dir / f'state-{index:02d}.svg' for index in range(32)]
-    missing = [index for index, path in enumerate(state_paths) if not path.is_file()]
-    if missing:
-        shutil.rmtree(session_dir, ignore_errors=True)
-        return jsonify(error=f'Missing tessellation states: {missing}'), 400
-    try:
-        manifest = json.loads((session_dir / 'manifest.json').read_text('utf-8'))
-        states = [path.read_text('utf-8') for path in state_paths]
-        pattern = _tessellation_library.install(manifest, states)
-    except (PatternValidationError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
-        shutil.rmtree(session_dir, ignore_errors=True)
-        return jsonify(error=str(exc) or 'Invalid tessellation package'), 400
-    replace_tessellation_pattern(pattern)
-    shutil.rmtree(session_dir, ignore_errors=True)
-    return jsonify(
-        ok=True,
-        pattern={'id': pattern.id, 'name': pattern.name, 'source': pattern.source},
-        pfms=list_pfms(),
+# Resolved per request rather than captured: tests point the libraries and their
+# import roots at a temporary workspace by rebinding these module globals.
+library_routes = create_library_routes(
+    LibraryRouteDeps(
+        tessellation_library=lambda: _tessellation_library,
+        tessellation_session_root=lambda: _tessellation_session_root,
+        shape_library=lambda: _shape_library,
+        shape_session_root=lambda: _shape_session_root,
     )
+)
 
-
-@routes.route('/api/tessellations')
-def api_tessellations_list():
-    return jsonify(patterns=_tessellation_library.list())
-
-
-# ── Custom dither shapes (direct upload + Cavalry bake) ─────────────────────────
-
-@routes.route('/api/shapes', methods=['POST'])
-def api_shape_upload():
-    f = request.files.get('file')
-    if not f:
-        return jsonify(error='No file'), 400
-    if not f.filename.lower().endswith('.svg'):
-        return jsonify(error='SVG files only'), 400
-    raw = f.read()
-    if len(raw) > MAX_SVG_BYTES:
-        return jsonify(error=f'SVG exceeds {MAX_SVG_BYTES} bytes'), 413
-    name = (request.form.get('name') or Path(f.filename).stem or 'Shape').strip()
-    manifest = {'format_version': 1, 'name': name[:80],
-                'state_count': 1, 'bounds': None}
-    try:
-        shape = _shape_library.install(manifest, [raw.decode('utf-8', 'replace')],
-                                       source='upload')
-    except ShapeValidationError as exc:
-        return jsonify(error=str(exc) or 'Invalid shape SVG'), 400
-    replace_shape_pfm(shape)
-    return jsonify(
-        ok=True,
-        shape={'id': shape.id, 'name': shape.name, 'source': shape.source},
-        pfms=list_pfms(),
-    )
-
-
-@routes.route('/api/shapes')
-def api_shapes_list():
-    return jsonify(shapes=_shape_library.list())
-
-
-def _shape_session_state_count(session_dir):
-    try:
-        manifest = json.loads((session_dir / 'manifest.json').read_text('utf-8'))
-        count = manifest.get('state_count')
-        if isinstance(count, bool) or not isinstance(count, int):
-            return None
-        if not (1 <= count <= SHAPE_MAX_STATES):
-            return None
-        return count
-    except (OSError, json.JSONDecodeError, UnicodeError):
-        return None
-
-
-@routes.route('/api/shapes/sessions', methods=['POST'])
-def api_shape_session_create():
-    manifest = request.get_json(silent=True)
-    if not isinstance(manifest, dict):
-        return jsonify(error='Manifest must be a JSON object'), 400
-    count = manifest.get('state_count')
-    if isinstance(count, bool) or not isinstance(count, int) \
-            or not (1 <= count <= SHAPE_MAX_STATES):
-        return jsonify(
-            error=f'state_count must be an integer in 1..{SHAPE_MAX_STATES}'), 400
-    return jsonify(session_id=_create_import_session(_shape_session_root, manifest))
-
-
-@routes.route('/api/shapes/sessions/<session_id>/states/<int:index>', methods=['POST'])
-def api_shape_session_state(session_id, index):
-    session_dir = _import_session_dir(_shape_session_root, session_id)
-    if session_dir is None:
-        return jsonify(error='Unknown or expired shape session'), 404
-    count = _shape_session_state_count(session_dir)
-    if count is None or index < 0 or index >= count:
-        return jsonify(error=f'State index must be between 0 and {count or "?"}'), 400
-    error = _store_session_state(session_dir, index)
-    if error is not None:
-        return error
-    return jsonify(ok=True, index=index)
-
-
-@routes.route('/api/shapes/sessions/<session_id>/finalize', methods=['POST'])
-def api_shape_session_finalize(session_id):
-    session_dir = _import_session_dir(_shape_session_root, session_id)
-    if session_dir is None:
-        return jsonify(error='Unknown or expired shape session'), 404
-    count = _shape_session_state_count(session_dir)
-    if count is None:
-        shutil.rmtree(session_dir, ignore_errors=True)
-        return jsonify(error='Invalid shape manifest'), 400
-    state_paths = [session_dir / f'state-{index:02d}.svg' for index in range(count)]
-    missing = [index for index, path in enumerate(state_paths) if not path.is_file()]
-    if missing:
-        shutil.rmtree(session_dir, ignore_errors=True)
-        return jsonify(error=f'Missing shape states: {missing}'), 400
-    try:
-        manifest = json.loads((session_dir / 'manifest.json').read_text('utf-8'))
-        states = [path.read_text('utf-8') for path in state_paths]
-        shape = _shape_library.install(manifest, states, source='cavalry')
-    except (ShapeValidationError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
-        shutil.rmtree(session_dir, ignore_errors=True)
-        return jsonify(error=str(exc) or 'Invalid shape package'), 400
-    replace_shape_pfm(shape)
-    shutil.rmtree(session_dir, ignore_errors=True)
-    return jsonify(
-        ok=True,
-        shape={'id': shape.id, 'name': shape.name, 'source': shape.source},
-        pfms=list_pfms(),
-    )
-
-
-@routes.route('/static/pfm-previews/<pattern_id>.png')
-def custom_tessellation_preview(pattern_id):
-    if re.fullmatch(r'tessellation_custom_[a-z0-9_]+', pattern_id or ''):
-        preview_path = _tessellation_library.root / pattern_id / 'preview.png'
-    elif re.fullmatch(r'shape_dither_custom_[a-z0-9_]+', pattern_id or ''):
-        preview_path = _shape_library.root / pattern_id / 'preview.png'
-    else:
-        # Builtin PFM previews are plain static files; this route shadows the
-        # whole /static/pfm-previews/ prefix, so serve them explicitly.
-        return current_app.send_static_file(f'pfm-previews/{pattern_id}.png')
-    if not preview_path.is_file():
-        return jsonify(error='Unknown preview'), 404
-    return send_file(preview_path, mimetype='image/png')
 
 @routes.route('/api/pfm/list')
 def api_pfm_list():
@@ -1403,7 +1181,7 @@ def api_export_cancel():
 # Backwards-compatible import surface for tests and ``python -m web.server``.
 # New WSGI integrations should import ``web.app:create_app`` directly.
 blueprints = (routes, project_routes, composition_routes, segmentation_routes,
-              machine_routes, plot_routes)
+              library_routes, machine_routes, plot_routes)
 app_components = AppComponents(
     blueprints=blueprints,
     before_request=_wide_event_start,

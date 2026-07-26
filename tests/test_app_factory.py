@@ -87,6 +87,25 @@ def test_segmentation_surface_is_served_by_its_own_blueprint():
         assert owners.get(path) == "segmentation", path
 
 
+def test_library_surface_is_served_by_its_own_blueprint():
+    owners = _owners(create_app({"TESTING": True}))
+
+    for path in (
+        "/api/tessellations",
+        "/api/tessellations/sessions",
+        "/api/tessellations/sessions/<session_id>/states/<int:index>",
+        "/api/tessellations/sessions/<session_id>/finalize",
+        "/api/shapes",
+        "/api/shapes/sessions",
+        "/api/shapes/sessions/<session_id>/states/<int:index>",
+        "/api/shapes/sessions/<session_id>/finalize",
+        # Shadows the whole /static/pfm-previews/ prefix so installed patterns
+        # can serve their own previews; builtins fall through to static files.
+        "/static/pfm-previews/<pattern_id>.png",
+    ):
+        assert owners.get(path) == "libraries", path
+
+
 def test_blueprint_request_hooks_run_on_factory_app():
     created = create_app({"TESTING": True})
     response = created.test_client().get("/favicon.ico")
