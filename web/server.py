@@ -2,6 +2,7 @@ import os, json, threading, queue, time, logging
 from pathlib import Path
 
 from flask import Blueprint, request, jsonify, Response, send_file, g
+from werkzeug.exceptions import ClientDisconnected
 
 from web.app import AppComponents, create_app
 from web import obslog
@@ -56,6 +57,20 @@ _LOG_SUPPRESS_PATHS = {
     '/api/debug/config', '/api/debug/actions', '/favicon.ico',
 }
 
+# A client hanging up on a streaming response closes the response generator,
+# and Flask hands that to teardown as GeneratorExit (or a broken pipe once
+# bytes are already in flight). It is a normal disconnect, not a server fault —
+# /api/stream sees one on every page navigation — so it must not be logged as
+# an unhandled 500.
+_DISCONNECT_EXCEPTIONS = (GeneratorExit, ConnectionError, ClientDisconnected)
+
+
+def _exc_text(exc: BaseException) -> str:
+    """Identify the exception even when it carries no message: GeneratorExit and
+    friends stringify to '', which used to log a bare `error=""`."""
+    detail = str(exc)
+    return f'{type(exc).__name__}: {detail}' if detail else type(exc).__name__
+
 
 def _wide_event_start():
     g.request_id = request.headers.get('X-Request-Id') or obslog.new_request_id()
@@ -75,11 +90,16 @@ def _wide_event_finish(resp):
 
 
 def _wide_event_teardown(exc):
-    # Catch unhandled 500s where after_request never ran.
+    # Catch unhandled 500s where after_request never ran. Deliberately outside
+    # _LOG_SUPPRESS_PATHS: those paths are muted for volume, but a genuine crash
+    # on one still deserves a line.
     wide = getattr(g, 'wide', None)
-    if exc is not None and wide is not None and not wide._emitted:
-        wide.set(method=request.method, path=request.path, status=500)
-        wide.emit('error', level=logging.ERROR, error=str(exc))
+    if exc is None or wide is None or wide._emitted:
+        return
+    if isinstance(exc, _DISCONNECT_EXCEPTIONS):
+        return
+    wide.set(method=request.method, path=request.path, status=500)
+    wide.emit('error', level=logging.ERROR, error=_exc_text(exc))
 
 
 # ── Settings ──────────────────────────────────────────────────────────────────
