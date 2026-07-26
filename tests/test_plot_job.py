@@ -13,7 +13,7 @@ class PlotJobTest(unittest.TestCase):
         self.old_thread = server._plot_thread
         self.old_stop_state = server._stop_event.is_set()
         server.PLOT_JOB_PATH = Path(self.tmp.name) / "plot-job.json"
-        server.PLOT_PATHS_CACHE = Path(self.tmp.name) / "plot-paths.pkl"
+        server.PLOT_PATHS_CACHE = Path(self.tmp.name) / "plot-paths.bin"
         server._plot_thread = None
         server._stop_event.clear()
 
@@ -122,6 +122,24 @@ class PlotJobTest(unittest.TestCase):
         self.assertEqual(len(polylines), 2)
         signature = server._paths_signature(svg, settings, placement)
         self.assertEqual(len(server._load_cached_polylines(signature)), 2)
+
+    def test_cached_circles_keep_their_native_arc(self):
+        # A circle plots as one G2 only while the arc tag survives; losing it
+        # across the cache would silently downgrade every replot to segments.
+        svg = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20">
+          <circle cx="10" cy="10" r="5"/>
+        </svg>"""
+        settings = {"curve_step_mm": 0.5, "reordering": "none"}
+        placement = {"x": 2.0, "y": 3.0}
+
+        parsed = server._resolve_polylines(svg, settings, placement)
+        cached = server._load_cached_polylines(
+            server._paths_signature(svg, settings, placement))
+
+        self.assertEqual(len(cached), 1)
+        self.assertIsInstance(cached[0], server.ArcPath)
+        self.assertEqual(cached[0].arc, parsed[0].arc)
+        self.assertEqual(list(cached[0]), list(parsed[0]))
 
 
 if __name__ == "__main__":

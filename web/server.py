@@ -1,4 +1,4 @@
-import os, json, threading, queue, time, pickle, hashlib, logging
+import os, json, threading, queue, time, logging
 import contextlib, itertools
 from pathlib import Path
 
@@ -24,7 +24,7 @@ from web.routes.segmentation import (
 from web.services import pathfinding
 from web.session import SESSION
 
-from plotter import grbl as _grbl, paths as _paths
+from plotter import cache as paths_cache, grbl as _grbl, paths as _paths
 from plotter.jobs import PlotJobStore
 from plotter.worker import PlotWorker, PlotWorkerDeps
 
@@ -88,12 +88,15 @@ def _wide_event_teardown(exc):
 _STATE_DIR = project_mod.WORKSPACE / 'state'
 SETTINGS_PATH = _STATE_DIR / 'plotter-settings.json'
 PLOT_JOB_PATH = _STATE_DIR / 'resume-job.json'
-PLOT_PATHS_CACHE = _STATE_DIR / 'paths-cache.pkl'
+PLOT_PATHS_CACHE = _STATE_DIR / 'paths-cache.bin'
 
+# The paths cache is deliberately absent: it used to be a pickle, the new
+# format cannot read one, and it is pure derived data — re-parsing the drawing
+# once costs less than any migration would. Old ~/.plotter_paths_cache.pkl
+# files are simply left alone; nothing reads them any more.
 _LEGACY_DOTFILES = {
     SETTINGS_PATH: Path.home() / '.plotter_settings.json',
     PLOT_JOB_PATH: Path.home() / '.plotter_resume_job.json',
-    PLOT_PATHS_CACHE: Path.home() / '.plotter_paths_cache.pkl',
 }
 
 
@@ -481,41 +484,18 @@ def _shift_poly(poly, ox, oy):
     return shifted
 
 # ── Parsed-paths cache ───────────────────────────────────────────────────────
-# svg_to_polylines (curve flattening) + reordering (nearest / two-opt) is the
-# slow part of a plot. Cache the final placed polylines keyed by everything that
-# affects them, so resuming or re-plotting the same drawing skips re-parsing.
+# The file format, the signature and the reasoning live in plotter/cache.py.
+# The path is a callable so tests can repoint PLOT_PATHS_CACHE at a temp
+# directory between calls.
+_paths_cache = paths_cache.PathsCache(path=lambda: PLOT_PATHS_CACHE)
 
-def _paths_signature(svg_bytes, settings, placement):
-    meta = {
-        'curve_step_mm': float((settings or {}).get('curve_step_mm', 0.5) or 0.5),
-        'reordering': _reordering_mode(settings),
-        'merge_tol': round(float((settings or {}).get('merge_tolerance_mm', 0) or 0), 4),
-        'px': round(float((placement or {}).get('x', 0.0)), 4),
-        'py': round(float((placement or {}).get('y', 0.0)), 4),
-    }
-    h = hashlib.sha256()
-    h.update(svg_bytes)
-    h.update(json.dumps(meta, sort_keys=True).encode())
-    return h.hexdigest()
+_paths_signature = paths_cache.signature
 
 def _load_cached_polylines(sig):
-    try:
-        with open(PLOT_PATHS_CACHE, 'rb') as f:
-            data = pickle.load(f)
-        if data.get('sig') == sig:
-            return data.get('polylines')
-    except Exception:
-        return None
-    return None
+    return _paths_cache.load(sig)
 
 def _save_cached_polylines(sig, polylines):
-    try:
-        tmp = PLOT_PATHS_CACHE.with_suffix('.tmp')
-        with open(tmp, 'wb') as f:
-            pickle.dump({'sig': sig, 'polylines': polylines}, f, protocol=pickle.HIGHEST_PROTOCOL)
-        tmp.replace(PLOT_PATHS_CACHE)
-    except Exception:
-        pass
+    _paths_cache.store(sig, polylines)
 
 def _resolve_polylines(svg_bytes, settings, placement, on_progress=None):
     """Parse the SVG to placed polylines, or reuse the cache when the drawing,

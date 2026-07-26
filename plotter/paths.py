@@ -53,15 +53,6 @@ class ArcPath(list):
     """
     arc = None  # {'cx', 'cy', 'r'} in machine mm, or None
 
-    def __reduce__(self):  # preserve `arc` across the pickle paths cache
-        return (_rebuild_path, (list(self), self.arc))
-
-
-def _rebuild_path(items, arc):
-    p = ArcPath(items)
-    p.arc = arc
-    return p
-
 
 def _clone(poly):
     arc = getattr(poly, 'arc', None)

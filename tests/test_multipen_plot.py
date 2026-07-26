@@ -149,7 +149,7 @@ class MultiPenJobTest(unittest.TestCase):
         # happens to run after this file. Restore what was actually there.
         self.old_fake = os.environ.get("PLOTTER_FAKE_SERIAL")
         server.PLOT_JOB_PATH = Path(self.tmp.name) / "plot-job.json"
-        server.PLOT_PATHS_CACHE = Path(self.tmp.name) / "plot-paths.pkl"
+        server.PLOT_PATHS_CACHE = Path(self.tmp.name) / "plot-paths.bin"
         server._plot_thread = None
         server._stop_event.clear()
         server._pen_change_event.clear()

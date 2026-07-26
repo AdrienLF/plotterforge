@@ -90,8 +90,9 @@ built into the app and opens from inside it.
   fully testable.
 - `frontend/` — a Svelte 5 single-page app. `npm run build` writes to
   `web/static/app`, which is committed so end users skip the JS toolchain.
-- `plotter/` — the plotter side: SVG flattening, path ordering and travel
-  estimates. Pure geometry, no Flask, so profiling and scripts can import it.
+- `plotter/` — the plotter side: SVG flattening, path ordering, travel
+  estimates and the parsed-path cache. Pure geometry, no Flask, so profiling
+  and scripts can import it.
 - `web/` — the Flask application. `routes/` holds one blueprint per area
   (projects, composition, machine, plotting); `services/` holds the operations
   that own real orchestration and import no Flask; `session.py` is the mutable
@@ -224,7 +225,8 @@ the serial port while running, so stop it before plotting from PlotterForge.
 ```
 engine/        Conversion engine: styles, samplers, pens, drawing area,
                version control, GPU/CPU backend, SVG output
-plotter/       Plotter side: SVG → polylines, path ordering, travel estimates
+plotter/       Plotter side: SVG → polylines, path ordering, travel estimates,
+               parsed-path cache
 integrations/  Third-party adapters (SAM2 segmentation)
 frontend/      Svelte 5 SPA; `npm run build` → web/static/app
 web/           Flask app: routes/ blueprints, services/ operations, Grbl driver
