@@ -2,6 +2,7 @@
 // per-layer style, and the run itself — the app's longest request.
 
 import { studio, pushLog, reportError } from "../state.svelte";
+import type { CompositionPayload } from "../generated/contracts";
 import type { CompositionLayerT, Param, PathfindingStyleT } from "../types";
 import { jget, jpost } from "./http";
 import { currentGeneration, isCurrentProject } from "./projectGeneration";
@@ -31,7 +32,7 @@ export function layerStyle(layer: CompositionLayerT | null | undefined) {
 export async function selectPfm(id: string, generation = currentGeneration()) {
   if (!isCurrentProject(generation)) return false;
   studio.pfmId = id;
-  const sch = await jget(`/api/pfm/${id}/schema`);
+  const sch = await jget<{ params: Param[] }>(`/api/pfm/${id}/schema`);
   if (!isCurrentProject(generation)) return false;
   studio.schema = sch.params;
   studio.params = { ...paramDefaults(sch.params), ...studio.params };
@@ -43,7 +44,7 @@ export async function selectPfm(id: string, generation = currentGeneration()) {
 }
 
 export async function loadLayerStyleSchema(pfmId: string) {
-  const sch = await jget(`/api/pfm/${pfmId}/schema`);
+  const sch = await jget<{ params: Param[] }>(`/api/pfm/${pfmId}/schema`);
   studio.layerStyleSchema = sch.params;
   return sch.params as Param[];
 }
@@ -68,16 +69,25 @@ export async function generateLayerPathfinding(id: string, opts: { draft?: boole
   try {
     await saveArea();
     await savePens();
-    const j = await jpost(`/api/composition/layers/${id}/pathfinding/generate`, {
-      pfm_id: style.pfm_id,
-      params: style.params,
-      region_id: layer.region_id,
-      enabled: style.enabled,
-      display_mode: layer.display_mode,
-      area: studio.area,
-      drawing_set: studio.drawingSet,
-      draft: Boolean(opts.draft),
-    });
+    const j = await jpost<
+      CompositionPayload & {
+        stats?: {
+          total: number;
+          length_mm: number;
+          backend: string;
+          per_pen: { name: string; colour: string; count: number }[];
+        };
+      }
+    >(`/api/composition/layers/${id}/pathfinding/generate`, {
+        pfm_id: style.pfm_id,
+        params: style.params,
+        region_id: layer.region_id,
+        enabled: style.enabled,
+        display_mode: layer.display_mode,
+        area: studio.area,
+        drawing_set: studio.drawingSet,
+        draft: Boolean(opts.draft),
+      });
     applyComposition(j);
     // The composition-first endpoint returns run stats in the response
     // (the legacy /api/process flow got them via the SSE "done" event).

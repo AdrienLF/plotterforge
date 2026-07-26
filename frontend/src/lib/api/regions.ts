@@ -3,6 +3,13 @@
 
 import { studio, pushLog, reportError } from "../state.svelte";
 import type { SegmentationPromptT } from "../types";
+import type {
+  BoundingBox,
+  CompositionPayload,
+  FieldMask,
+  RegionsPayload,
+  SegmentationStatus,
+} from "../generated/contracts";
 import { jget, jpost } from "./http";
 import { currentGeneration, isCurrentProject } from "./projectGeneration";
 import { applyComposition } from "./composition";
@@ -15,9 +22,9 @@ function scheduleSamPoll() {
   if (samPollTimer) return;
   samPollTimer = setTimeout(async () => {
     samPollTimer = null;
-    let s: any;
+    let s: SegmentationStatus;
     try {
-      s = await jget("/api/segmentation/status");
+      s = await jget<SegmentationStatus>("/api/segmentation/status");
     } catch {
       return; // give up quietly; re-selecting the model retriggers polling
     }
@@ -30,7 +37,7 @@ function scheduleSamPoll() {
   }, 1500);
 }
 
-export function applyRegions(payload: any) {
+export function applyRegions(payload: RegionsPayload) {
   if (payload?.regions) studio.regions = payload.regions;
   if (payload && "selected_region_id" in payload) {
     studio.selectedRegionId = payload.selected_region_id ?? null;
@@ -50,7 +57,10 @@ export async function selectRegion(id: string) {
 
 export async function setSamModel(model: string) {
   try {
-    studio.segmentationStatus = await jpost("/api/segmentation/model", { model });
+    studio.segmentationStatus = await jpost<SegmentationStatus>(
+      "/api/segmentation/model",
+      { model },
+    );
     pushLog(`SAM model → ${model.replace("sam2.1_hiera_", "")}`);
     scheduleSamPoll();
   } catch (e) {
@@ -79,7 +89,12 @@ export async function predictRegion(prompt?: SegmentationPromptT) {
   }
   studio.regionPredicting = true;
   try {
-    const j = await jpost("/api/segmentation/predict", body);
+    const j = await jpost<{
+      mask_png: string;
+      bbox_px: BoundingBox | null;
+      positive_points: { x: number; y: number }[];
+      negative_points: { x: number; y: number }[];
+    }>("/api/segmentation/predict", body);
     // A prediction can outlive the project it was asked for: SAM2 on CPU takes
     // seconds. Dropping the result is the only correct answer once the project
     // has moved on — the mask describes an image that is no longer open.
@@ -104,7 +119,7 @@ export async function saveRegion(name = "Region", invert = false) {
     pushLog("No region mask to save");
     return null;
   }
-  const j = await jpost("/api/regions", {
+  const j = await jpost<RegionsPayload>("/api/regions", {
     name,
     mask_png: studio.regionDraftMask,
     bbox_px: studio.regionDraftBbox,
@@ -120,18 +135,25 @@ export async function saveRegion(name = "Region", invert = false) {
 }
 
 export async function renameRegion(id: string, name: string) {
-  const j = await jpost(`/api/regions/${id}`, { name }, "PATCH");
+  const j = await jpost<RegionsPayload>(`/api/regions/${id}`, { name }, "PATCH");
   applyRegions(j);
 }
 
 export async function deleteRegion(id: string) {
-  const j = await jpost(`/api/regions/${id}`, undefined, "DELETE");
+  const j = await jpost<RegionsPayload>(
+    `/api/regions/${id}`,
+    undefined,
+    "DELETE",
+  );
   applyRegions(j);
   if (studio.selectedRegionId === id) studio.selectedRegionId = j.selected_region_id ?? null;
 }
 
 export async function createFieldMask(name: string, dataUrl: string) {
-  const j = await jpost("/api/fields", { name, image: dataUrl });
+  const j = await jpost<{ field_mask?: FieldMask }>("/api/fields", {
+    name,
+    image: dataUrl,
+  });
   if (j.field_mask) {
     studio.fieldMasks = [...studio.fieldMasks, j.field_mask];
     pushLog(`Saved field mask ${j.field_mask.name}`);
@@ -145,7 +167,11 @@ export async function deleteFieldMask(id: string) {
 }
 
 export async function renameFieldMask(id: string, name: string) {
-  const j = await jpost(`/api/fields/${id}`, { name }, "PATCH");
+  const j = await jpost<{ field_mask?: FieldMask }>(
+    `/api/fields/${id}`,
+    { name },
+    "PATCH",
+  );
   studio.fieldMasks = studio.fieldMasks.map((m) =>
     m.id === id ? { ...m, name: j.field_mask?.name ?? name } : m,
   );
@@ -157,9 +183,17 @@ export async function uploadImage(file: File) {
     const fd = new FormData();
     fd.append("file", file);
     const r = await fetch("/api/image", { method: "POST", body: fd });
-    const j = await r.json();
+    const j = (await r.json()) as {
+      image_url?: string;
+      data_url?: string;
+      name: string;
+      width: number;
+      height: number;
+      composition?: CompositionPayload["composition"];
+      error?: string;
+    };
     if (!r.ok) throw new Error(j.error || "upload failed");
-    studio.imageUrl = j.image_url ?? j.data_url;
+    studio.imageUrl = j.image_url ?? j.data_url ?? null;
     studio.imageName = j.name;
     studio.imageW = j.width;
     studio.imageH = j.height;
@@ -167,7 +201,7 @@ export async function uploadImage(file: File) {
     studio.selectedRegionId = null;
     clearRegionDraft();
     // The import also created a raster layer, fitted into the drawing area.
-    if (j.composition) applyComposition(j);
+    if (j.composition) applyComposition({ composition: j.composition });
     studio.status = "Ready";
     pushLog(`Loaded image ${j.name} (${j.width}×${j.height})`);
   } catch (e) {

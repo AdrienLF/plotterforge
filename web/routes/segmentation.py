@@ -28,6 +28,7 @@ from engine import fields
 from engine.pfm import REGISTRY, get as get_pfm
 from engine.regions import mask_bbox
 from integrations.sam2 import LocalSam2Adapter
+from web.contracts import Composition as CompositionContract, RegionsPayload
 from web.obslog import WideEvent
 
 
@@ -38,7 +39,7 @@ class SegmentationRouteDeps:
     # reads server config.
     settings: dict
     save_settings: Callable[[dict], None]
-    composition_payload: Callable[..., dict]
+    composition_payload: Callable[..., CompositionContract]
     mark_composition_dirty: Callable[[], None]
 
 
@@ -100,7 +101,7 @@ def create_segmentation_routes(deps: SegmentationRouteDeps) -> Blueprint:
     routes = Blueprint("segmentation", __name__)
     session = deps.session
 
-    def regions_payload():
+    def regions_payload() -> RegionsPayload:
         return {
             'regions': [r.to_dict() for r in getattr(session.project, 'regions', [])],
             'selected_region_id': getattr(session.project, 'selected_region_id', None),

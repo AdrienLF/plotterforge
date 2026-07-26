@@ -28,6 +28,7 @@ from engine.composition import (
     Composition, normalize_svg_to_page, parse_svg_size_mm,
 )
 from web import layers
+from web.contracts import Composition as CompositionContract
 from web.obslog import WideEvent
 from web.services import pathfinding
 
@@ -37,7 +38,7 @@ class CompositionRouteDeps:
     session: Any
 
     # Composition plumbing shared with the routes still in web.server.
-    composition_payload: Callable[..., dict]
+    composition_payload: Callable[..., CompositionContract]
     mark_composition_dirty: Callable[[], None]
     replace_selected_layer: Callable[[str, str, str, dict], Any]
     push_undo: Callable[[str], None]

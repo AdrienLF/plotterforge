@@ -3,6 +3,7 @@
 // generate or plot holds its HTTP request open.
 
 import { studio, pushLog, reportError } from "../state.svelte";
+import type { ProcEvent, SseEvent } from "../generated/contracts";
 import { refreshComposition } from "./composition";
 import { refreshEstimate, refreshPlotJob } from "./plotting";
 
@@ -38,9 +39,9 @@ setInterval(sweepCavalryConnections, 2000);
 export function connectStream() {
   const es = new EventSource("/api/stream");
   es.onmessage = (ev) => {
-    let m: any;
+    let m: SseEvent;
     try {
-      m = JSON.parse(ev.data);
+      m = JSON.parse(ev.data) as SseEvent;
     } catch {
       return;
     }
@@ -66,8 +67,8 @@ export function connectStream() {
       if (m.state === "pen_change") {
         studio.status = "Change pen";
         studio.penChange = {
-          name: m.name,
-          colour: m.colour,
+          name: m.name ?? "Pen",
+          colour: m.colour ?? "#000000",
           pen_index: m.pen_index ?? 0,
           pen_total: m.pen_total ?? 0,
           copy_index: m.copy_index ?? 0,
@@ -114,7 +115,7 @@ export function connectStream() {
         studio.progress = m.frac ?? 0;
         if (m.stage && m.stage !== "done") studio.status = "Generating · " + m.stage;
       } else if (m.total) {
-        studio.progress = m.done / m.total;
+        studio.progress = (m.done ?? 0) / m.total;
       }
     } else if (m.t === "error") {
       reportError("Plotter error", m.msg);
@@ -126,7 +127,7 @@ export function connectStream() {
   return es;
 }
 
-function handleProc(m: any) {
+function handleProc(m: ProcEvent) {
   if (m.state === "running") {
     studio.processing = true;
     studio.status = "Processing";

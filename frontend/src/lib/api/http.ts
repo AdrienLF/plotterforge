@@ -2,20 +2,29 @@
 // `error` field rather than a bare status, so callers can surface what actually
 // went wrong.
 
-export async function jget(url: string) {
-  const r = await fetch(url);
-  if (!r.ok) throw new Error((await r.json().catch(() => ({})))?.error || r.statusText);
-  return r.json();
+async function responseError(response: Response) {
+  const payload = (await response.json().catch(() => ({}))) as { error?: string };
+  return payload.error || response.statusText;
 }
 
-export async function jpost(url: string, body?: any, method = "POST") {
+export async function jget<Payload>(url: string): Promise<Payload> {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(await responseError(r));
+  return r.json() as Promise<Payload>;
+}
+
+export async function jpost<Payload, Body = unknown>(
+  url: string,
+  body?: Body,
+  method = "POST",
+): Promise<Payload> {
   const r = await fetch(url, {
     method,
     headers: { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (!r.ok) throw new Error((await r.json().catch(() => ({})))?.error || r.statusText);
-  return r.json();
+  if (!r.ok) throw new Error(await responseError(r));
+  return r.json() as Promise<Payload>;
 }
 
 // Svelte's deeply reactive state is a Proxy, which structuredClone rejects.

@@ -14,6 +14,8 @@ from typing import Any, Callable
 
 from flask import Blueprint, Response, g, jsonify, request, stream_with_context
 
+from web.contracts import PlotJob
+
 
 @dataclass(frozen=True)
 class PlotRouteDeps:
@@ -25,7 +27,7 @@ class PlotRouteDeps:
     split_svg_pens: Callable[[bytes], list[dict]]
     load_job: Callable[[], dict | None]
     normalise_job: Callable[[dict | None], dict | None]
-    public_job: Callable[[dict | None], dict]
+    public_job: Callable[[dict | None], PlotJob]
     create_job: Callable[[bytes, dict, dict], dict]
     delete_job: Callable[[], None]
     get_plot_thread: Callable[[], Any]

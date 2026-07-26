@@ -7,6 +7,15 @@
 
 import { studio } from "../state.svelte";
 import { plotPlayback } from "../plotPlayback.svelte";
+import type {
+  CompositionPayload,
+  FieldMasksPayload,
+  PlotJob,
+  ProjectPayload,
+  RegionsPayload,
+  SegmentationStatus,
+} from "../generated/contracts";
+import type { AreaT, DrawingSetT, PfmInfo } from "../types";
 import { jget, jpost } from "./http";
 import {
   beginProjectGeneration,
@@ -25,7 +34,7 @@ export function invalidateProjectWork() {
   return beginProjectGeneration();
 }
 
-export function applyProject(payload: any) {
+export function applyProject(payload: ProjectPayload) {
   if (payload?.projects) studio.projects = payload.projects;
   if (payload?.current) {
     studio.currentProject = { id: payload.current.id, name: payload.current.name };
@@ -40,17 +49,17 @@ export function applyProject(payload: any) {
 export async function boot(generation = beginProjectGeneration()) {
   try {
     const [list, gens, area, pens, settings, plotJob, composition, projects, regions, segStatus, fieldMasks] = await Promise.all([
-      jget("/api/pfm/list"),
-      jget("/api/generate/list"),
-      jget("/api/area"),
-      jget("/api/pens"),
-      jget("/api/settings"),
-      jget("/api/plot/job"),
-      jget("/api/composition"),
-      jget("/api/projects"),
-      jget("/api/regions"),
-      jget("/api/segmentation/status"),
-      jget("/api/fields"),
+      jget<{ pfms: PfmInfo[]; backend: string }>("/api/pfm/list"),
+      jget<{ generators: { id: string; name: string }[] }>("/api/generate/list"),
+      jget<{ area: AreaT; presets: Record<string, [number, number]> }>("/api/area"),
+      jget<{ drawing_set: DrawingSetT; libraries: string[] }>("/api/pens"),
+      jget<Record<string, any>>("/api/settings"),
+      jget<PlotJob>("/api/plot/job"),
+      jget<CompositionPayload>("/api/composition"),
+      jget<ProjectPayload>("/api/projects"),
+      jget<RegionsPayload>("/api/regions"),
+      jget<SegmentationStatus>("/api/segmentation/status"),
+      jget<FieldMasksPayload>("/api/fields"),
     ]);
     // Each sequential load below can be overtaken by another project opening,
     // so the guard is re-checked between them rather than only at the top.
@@ -88,7 +97,10 @@ export async function boot(generation = beginProjectGeneration()) {
 // Reload everything for a freshly created/opened project. Transient state is
 // cleared *before* boot so a failed load leaves nothing from the old project
 // on screen.
-export async function switchProject(payload: any, generation = beginProjectGeneration()) {
+export async function switchProject(
+  payload: ProjectPayload,
+  generation = beginProjectGeneration(),
+) {
   if (!isCurrentProject(generation)) return false;
   applyProject(payload);
   studio.previewSvg = null;
@@ -123,7 +135,7 @@ export async function switchProject(payload: any, generation = beginProjectGener
 export async function newProject(name: string) {
   const generation = beginProjectGeneration();
   try {
-    const payload = await jpost("/api/projects", { name });
+    const payload = await jpost<ProjectPayload>("/api/projects", { name });
     if (!isCurrentProject(generation)) return;
     await switchProject(payload, generation);
   } catch (error) {
@@ -135,7 +147,7 @@ export async function openProject(id: string) {
   if (id === studio.currentProject?.id) return;
   const generation = beginProjectGeneration();
   try {
-    const payload = await jpost(`/api/projects/${id}/open`);
+    const payload = await jpost<ProjectPayload>(`/api/projects/${id}/open`);
     if (!isCurrentProject(generation)) return;
     await switchProject(payload, generation);
   } catch (error) {
@@ -144,13 +156,17 @@ export async function openProject(id: string) {
 }
 
 export async function renameProject(id: string, name: string) {
-  applyProject(await jpost(`/api/projects/${id}`, { name }, "PATCH"));
+  applyProject(await jpost<ProjectPayload>(`/api/projects/${id}`, { name }, "PATCH"));
 }
 
 export async function deleteProject(id: string) {
   const generation = beginProjectGeneration();
   try {
-    const payload = await jpost(`/api/projects/${id}`, undefined, "DELETE");
+    const payload = await jpost<ProjectPayload>(
+      `/api/projects/${id}`,
+      undefined,
+      "DELETE",
+    );
     if (!isCurrentProject(generation)) return;
     await switchProject(payload, generation);
   } catch (error) {

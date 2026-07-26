@@ -116,14 +116,14 @@ class FrontendContractsTest(unittest.TestCase):
         self.assertIn('api.cavalrySession("continue")', app)
         self.assertIn('api.cavalrySession("new")', app)
         self.assertIn('api.cavalrySession("dismiss")', app)
-        self.assertIn('jpost("/api/composition/cavalry-layer")', api_ts)
-        self.assertIn('jpost("/api/cavalry/session", { action })', api_ts)
+        self.assertIn('"/api/composition/cavalry-layer"', api_ts)
+        self.assertIn('"/api/cavalry/session"', api_ts)
         self.assertIn('m.t === "cavalry_session"', api_ts)
 
         body = function_body(api_ts, "cavalrySession")
         self.assertIsNotNone(body)
         self.assertLess(
-            body.index('await jpost("/api/cavalry/session", { action })'),
+            body.index('"/api/cavalry/session"'),
             body.index("studio.cavalryPrompt = null"),
         )
 
@@ -209,7 +209,9 @@ class FrontendContractsTest(unittest.TestCase):
         self.assertIn("if (j.composition)", body)
         snapshot_branch, separator, legacy_branch = body.partition("else")
         self.assertTrue(separator)
-        self.assertIn("applyComposition(j)", snapshot_branch)
+        self.assertIn(
+            "applyComposition({ composition: j.composition })", snapshot_branch
+        )
         self.assertIn("studio.processing = false", snapshot_branch)
         self.assertIn('studio.status = "Ready"', snapshot_branch)
         self.assertIn("studio.stats = null", snapshot_branch)
@@ -289,10 +291,16 @@ class FrontendContractsTest(unittest.TestCase):
         self.assertNotIn("clampPlacement", viewport)
 
     def test_region_types_and_state_exist(self):
-        types = (ROOT / "frontend/src/lib/types.ts").read_text(encoding="utf-8")
+        types = (
+            (ROOT / "frontend/src/lib/types.ts").read_text(encoding="utf-8")
+            + (ROOT / "frontend/src/lib/generated/contracts.ts").read_text(
+                encoding="utf-8"
+            )
+        )
         state = (ROOT / "frontend/src/lib/state.svelte.ts").read_text(encoding="utf-8")
 
-        self.assertIn("export interface RegionT", types)
+        self.assertIn("export interface Region", types)
+        self.assertIn("export type RegionT = RegionContract", types)
         self.assertIn("export interface SegmentationPromptT", types)
         self.assertIn("regions = $state<RegionT[]>([])", state)
         self.assertIn("selectedRegionId = $state<string | null>(null)", state)
@@ -327,7 +335,12 @@ class FrontendContractsTest(unittest.TestCase):
     def test_layer_style_panel_contract_exists(self):
         app = (ROOT / "frontend/src/App.svelte").read_text(encoding="utf-8")
         panel = (ROOT / "frontend/src/components/panels/LayerStylePanel.svelte").read_text(encoding="utf-8")
-        types = (ROOT / "frontend/src/lib/types.ts").read_text(encoding="utf-8")
+        types = (
+            (ROOT / "frontend/src/lib/types.ts").read_text(encoding="utf-8")
+            + (ROOT / "frontend/src/lib/generated/contracts.ts").read_text(
+                encoding="utf-8"
+            )
+        )
         state = (ROOT / "frontend/src/lib/state.svelte.ts").read_text(encoding="utf-8")
         api_ts = api_source()
 

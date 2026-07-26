@@ -3,7 +3,8 @@
 // web/routes/machine.py.
 
 import { studio, pushLog } from "../state.svelte";
-import type { PlotPreview, PlotPen } from "../types";
+import type { PlotEstimate, PlotJob, PlotPen } from "../generated/contracts";
+import type { PlotPreview } from "../types";
 import { jget, jpost } from "./http";
 import { patchLayer } from "./composition";
 
@@ -34,7 +35,7 @@ export function normalizeReordering(value: any) {
 
 export async function plot() {
   studio.plotProgress = null;
-  const j = await jpost("/api/plot").catch((e) => {
+  const j = await jpost<{ job: PlotJob }>("/api/plot").catch((e) => {
     pushLog("Plot error: " + e.message);
     return null;
   });
@@ -43,7 +44,7 @@ export async function plot() {
 
 export async function resumePlot() {
   studio.plotProgress = null;
-  const j = await jpost("/api/plot/resume");
+  const j = await jpost<{ job: PlotJob }>("/api/plot/resume");
   if (j.job) studio.plotJob = j.job;
   pushLog("Resume requested");
 }
@@ -55,7 +56,10 @@ export async function stop() {
 
 export async function saveSettings() {
   if (!studio.settings) return;
-  const j = await jpost("/api/settings", studio.settings);
+  const j = await jpost<{ cfg: Record<string, any> }>(
+    "/api/settings",
+    studio.settings,
+  );
   studio.settings = { ...j.cfg, reordering: normalizeReordering(j.cfg.reordering) };
   pushLog(`Plotter settings saved · ${j.cfg.port}`);
 }
@@ -68,14 +72,16 @@ export async function refreshEstimate(silent = false) {
   // show/hide and occlusion toggles feel instant.
   if (studio.step !== "plot") return null;
   const r = await fetch("/api/plot/estimate");
-  const j = await r.json().catch(() => ({}));
+  const j = (await r.json().catch(() => ({}))) as Partial<PlotEstimate> & {
+    error?: string;
+  };
   if (!r.ok) {
     studio.plotEstimate = null;
     if (!silent) pushLog("Estimate error: " + (j.error || r.statusText));
     return null;
   }
-  studio.plotEstimate = j;
-  return j;
+  studio.plotEstimate = j as PlotEstimate;
+  return studio.plotEstimate;
 }
 
 export async function fetchPlotPreview(): Promise<PlotPreview | null> {
@@ -89,7 +95,7 @@ export async function fetchPlotPreview(): Promise<PlotPreview | null> {
 }
 
 export async function refreshPlotJob() {
-  const j = await jget("/api/plot/job");
+  const j = await jget<PlotJob>("/api/plot/job");
   studio.plotJob = j;
   return j;
 }
@@ -102,7 +108,9 @@ export async function discardPlotJob() {
 }
 
 export async function plotPens(): Promise<{ multi: boolean; pens: PlotPen[] }> {
-  const j = await jget("/api/plot/pens").catch(() => ({ multi: false, pens: [] }));
+  const j = await jget<{ multi: boolean; pens: PlotPen[] }>(
+    "/api/plot/pens",
+  ).catch(() => ({ multi: false, pens: [] }));
   return { multi: !!j.multi, pens: j.pens ?? [] };
 }
 
@@ -128,7 +136,7 @@ export async function savePlacement(silent = true) {
 }
 
 export async function manual(cmd: string, data: Record<string, any> = {}) {
-  const j = await jpost("/api/manual", { cmd, ...data });
+  const j = await jpost<{ status?: string }>("/api/manual", { cmd, ...data });
   if (j.status) studio.machineStatus = j.status;
   return j;
 }

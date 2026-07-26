@@ -26,6 +26,7 @@ from engine.pens import PEN_LIBRARIES, library_pens
 from engine.pfm import get as get_pfm
 from engine.project import VersionSnapshotError
 from engine.versioning import render_polyline_thumbnail
+from web.contracts import Composition as CompositionContract
 
 
 @dataclass(frozen=True)
@@ -47,7 +48,7 @@ class ArtifactRouteDeps:
     ensure_current_svg: Callable[[], bytes | None]
     recompose_current_svg: Callable[[], bytes | None]
     composition: Callable[..., Any]
-    composition_payload: Callable[..., dict]
+    composition_payload: Callable[..., CompositionContract]
 
     svg_to_polylines: Callable[..., list]
     emit: Callable[..., None]

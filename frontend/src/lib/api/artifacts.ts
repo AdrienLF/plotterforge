@@ -2,6 +2,14 @@
 // set, the shape library, versions and export. Mirrors web/routes/artifacts.py.
 
 import { studio, pushLog, reportError } from "../state.svelte";
+import type { Composition } from "../generated/contracts";
+import type {
+  AreaT,
+  DrawingSetT,
+  Param,
+  Pen,
+  VersionT,
+} from "../types";
 import { jget, jpost } from "./http";
 import { currentGeneration, isCurrentProject } from "./projectGeneration";
 import { applyComposition } from "./composition";
@@ -22,7 +30,9 @@ export async function savePens() {
 }
 
 export async function loadLibrary(name: string) {
-  const j = await jget(`/api/pens/library/${encodeURIComponent(name)}`);
+  const j = await jget<{ pens: Pen[] }>(
+    `/api/pens/library/${encodeURIComponent(name)}`,
+  );
   if (studio.drawingSet) studio.drawingSet.pens = j.pens;
   await savePens();
 }
@@ -31,7 +41,11 @@ export async function uploadShapeSvg(file: File) {
   const fd = new FormData();
   fd.append("file", file);
   const r = await fetch("/api/shapes", { method: "POST", body: fd });
-  const j = await r.json();
+  const j = (await r.json()) as {
+    error?: string;
+    pfms: typeof studio.pfms;
+    shape: { id: string; name: string; source: string };
+  };
   if (!r.ok) {
     reportError("Shape upload error", j.error || "Shape upload failed");
     return null;
@@ -42,7 +56,7 @@ export async function uploadShapeSvg(file: File) {
 }
 
 export async function refreshVersions(generation = currentGeneration()) {
-  const j = await jget("/api/versions");
+  const j = await jget<{ versions: VersionT[] }>("/api/versions");
   if (!isCurrentProject(generation)) return false;
   studio.versions = j.versions;
   return true;
@@ -74,7 +88,14 @@ export async function clearVersions() {
 }
 
 export async function loadVersion(id: string) {
-  const j = await jpost(`/api/versions/${id}/load`);
+  const j = await jpost<{
+    pfm_id: string;
+    schema: Param[];
+    params: Record<string, any>;
+    area: AreaT;
+    drawing_set: DrawingSetT;
+    composition?: Composition;
+  }>(`/api/versions/${id}/load`);
   studio.pfmId = j.pfm_id;
   studio.schema = j.schema;
   studio.params = j.params;
@@ -84,7 +105,7 @@ export async function loadVersion(id: string) {
   if (j.composition) {
     // The snapshot *is* the result: apply it and settle, rather than
     // regenerating artwork the user already approved.
-    applyComposition(j);
+    applyComposition({ composition: j.composition });
     const restoredLayer = studio.selectedLayer;
     await restoreGeneratorLayer(restoredLayer);
     studio.previewSvg = null;
@@ -140,8 +161,8 @@ export async function exportSvg(split = false) {
     a.remove();
     URL.revokeObjectURL(url);
     studio.status = "Exported";
-  } catch (e: any) {
-    if (e?.name === "AbortError") studio.status = "Export canceled";
+  } catch (e: unknown) {
+    if (e instanceof Error && e.name === "AbortError") studio.status = "Export canceled";
     else reportError("Export failed", e);
   } finally {
     studio.exporting = false;

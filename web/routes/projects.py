@@ -12,12 +12,14 @@ from typing import Any, Callable
 
 from flask import Blueprint, jsonify, request
 
+from web.contracts import CurrentProject, ProjectPayload
+
 
 @dataclass(frozen=True)
 class ProjectRouteDeps:
     session: Any
     project_store: Any
-    project_public: Callable[[Any], dict]
+    project_public: Callable[[Any], CurrentProject]
     transition_blocked: Callable[[], Any]
     switch_project: Callable[[str], Any]
 
@@ -27,7 +29,7 @@ def create_project_routes(deps: ProjectRouteDeps) -> Blueprint:
     session = deps.session
     store = deps.project_store
 
-    def payload():
+    def payload() -> ProjectPayload:
         return {
             "current": deps.project_public(session.project),
             "projects": store.list_projects(),

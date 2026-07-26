@@ -2,7 +2,7 @@
 // with, and the coalescing redraw that makes slider drags feel live.
 
 import { studio, reportError } from "../state.svelte";
-import type { CompositionLayerT } from "../types";
+import type { CompositionLayerT, Param } from "../types";
 import { cloneData, jget, jpost } from "./http";
 import { currentGeneration, isCurrentProject } from "./projectGeneration";
 
@@ -21,7 +21,12 @@ function flushGenerate() {
 export async function selectGenerator(id: string, generation = currentGeneration()) {
   if (!isCurrentProject(generation)) return false;
   studio.generatorId = id;
-  const sch = await jget(`/api/generate/${id}/schema`);
+  const sch = await jget<{
+    params: Param[];
+    editor?: string | null;
+    defaults?: Record<string, any>;
+    shape_types?: string[];
+  }>(`/api/generate/${id}/schema`);
   if (!isCurrentProject(generation)) return false;
   studio.genSchema = sch.params;
   studio.generatorEditor = sch.editor ?? null;

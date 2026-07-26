@@ -5,6 +5,7 @@ from flask import Blueprint, request, jsonify, Response, send_file, g
 
 from web.app import AppComponents, create_app
 from web import obslog
+from web.contracts import Composition as CompositionContract, CurrentProject
 from web.obslog import WideEvent, params_summary
 from web.routes.artifacts import ArtifactRouteDeps, create_artifact_routes
 from web.routes.composition import (
@@ -210,7 +211,7 @@ for _custom_shape in _shape_library.load_all():
     except Exception:
         LOG.exception('Could not register shape package %s', _custom_shape.id)
 
-def _project_public(p):
+def _project_public(p) -> CurrentProject:
     has_image = bool(p.image_path and p.image_path.exists())
     image_w = image_h = 0
     if has_image:
@@ -332,7 +333,7 @@ def _set_workflow_layer(svg, name, kind, source):
     _recompose_current_svg()  # workers read SESSION.current_svg right after — recompose now
     return layer
 
-def _composition_payload(project=None):
+def _composition_payload(project=None) -> CompositionContract:
     project = project if project is not None else SESSION.project
     return project.composition.to_dict(include_svg=True)
 
