@@ -1,0 +1,159 @@
+// Opening, creating and deleting projects — and `boot`, the one place that
+// loads a project's entire world in order.
+//
+// Every entry point here starts a new generation before its first await, so a
+// slower chain from the project being left cannot write into the one being
+// opened.
+
+import { studio } from "../state.svelte";
+import { plotPlayback } from "../plotPlayback.svelte";
+import { jget, jpost } from "./http";
+import {
+  beginProjectGeneration,
+  isCurrentProject,
+  reportBootError,
+} from "./projectGeneration";
+import { applyComposition } from "./composition";
+import { applyRegions, watchSamSetup } from "./regions";
+import { selectPfm } from "./pathfinding";
+import { restoreGeneratorLayer, selectGenerator } from "./generators";
+import { refreshVersions } from "./artifacts";
+import { normalizeReordering } from "./plotting";
+
+/** Abandon in-flight work without switching project (e.g. a destructive edit). */
+export function invalidateProjectWork() {
+  return beginProjectGeneration();
+}
+
+export function applyProject(payload: any) {
+  if (payload?.projects) studio.projects = payload.projects;
+  if (payload?.current) {
+    studio.currentProject = { id: payload.current.id, name: payload.current.name };
+    studio.imageName = payload.current.image_name || "";
+    studio.imageUrl = payload.current.image_url ?? null;
+    studio.imageW = payload.current.image_width ?? studio.imageW;
+    studio.imageH = payload.current.image_height ?? studio.imageH;
+    studio.selectedRegionId = payload.current.selected_region_id ?? studio.selectedRegionId;
+  }
+}
+
+export async function boot(generation = beginProjectGeneration()) {
+  try {
+    const [list, gens, area, pens, settings, plotJob, composition, projects, regions, segStatus, fieldMasks] = await Promise.all([
+      jget("/api/pfm/list"),
+      jget("/api/generate/list"),
+      jget("/api/area"),
+      jget("/api/pens"),
+      jget("/api/settings"),
+      jget("/api/plot/job"),
+      jget("/api/composition"),
+      jget("/api/projects"),
+      jget("/api/regions"),
+      jget("/api/segmentation/status"),
+      jget("/api/fields"),
+    ]);
+    // Each sequential load below can be overtaken by another project opening,
+    // so the guard is re-checked between them rather than only at the top.
+    if (!isCurrentProject(generation)) return false;
+    studio.pfms = list.pfms;
+    studio.backend = list.backend;
+    studio.generators = gens.generators;
+    studio.area = area.area;
+    studio.presets = area.presets;
+    studio.drawingSet = pens.drawing_set;
+    studio.libraries = pens.libraries;
+    studio.settings = { ...settings, reordering: normalizeReordering(settings.reordering) };
+    studio.plotJob = plotJob;
+    applyComposition(composition);
+    applyProject(projects);
+    applyRegions(regions);
+    studio.fieldMasks = fieldMasks?.field_masks ?? [];
+    studio.segmentationStatus = segStatus;
+    watchSamSetup();
+    await selectPfm(studio.pfmId, generation);
+    if (!isCurrentProject(generation)) return false;
+    await selectGenerator(studio.generatorId, generation);
+    if (!isCurrentProject(generation)) return false;
+    await restoreGeneratorLayer(studio.selectedLayer);
+    if (!isCurrentProject(generation)) return false;
+    await refreshVersions(generation);
+    if (!isCurrentProject(generation)) return false;
+    return true;
+  } catch (error) {
+    if (!isCurrentProject(generation)) return false;
+    throw error;
+  }
+}
+
+// Reload everything for a freshly created/opened project. Transient state is
+// cleared *before* boot so a failed load leaves nothing from the old project
+// on screen.
+export async function switchProject(payload: any, generation = beginProjectGeneration()) {
+  if (!isCurrentProject(generation)) return false;
+  applyProject(payload);
+  studio.previewSvg = null;
+  studio.stats = null;
+  studio.plotProgress = null;
+  studio.plotEstimate = null;
+  plotPlayback.reset();
+  studio.processing = false;
+  studio.plotting = false;
+  studio.progress = 0;
+  studio.status = "Idle";
+  studio.regionDraftMask = null;
+  studio.regionDraftBbox = null;
+  studio.regionPositivePoints = [];
+  studio.regionNegativePoints = [];
+  studio.regionSelecting = false;
+  studio.regionPredicting = false;
+  studio.maskMode = null;
+  studio.maskEdit = false;
+  studio.layerStyleOpen = false;
+  studio.cavalryPrompt = null;
+  try {
+    return await boot(generation);
+  } catch (error) {
+    // Reported, never rethrown: a switch is a user action with nowhere to
+    // propagate to, and the caller has already dropped the old project.
+    if (isCurrentProject(generation)) reportBootError(error);
+    return false;
+  }
+}
+
+export async function newProject(name: string) {
+  const generation = beginProjectGeneration();
+  try {
+    const payload = await jpost("/api/projects", { name });
+    if (!isCurrentProject(generation)) return;
+    await switchProject(payload, generation);
+  } catch (error) {
+    if (isCurrentProject(generation)) reportBootError(error);
+  }
+}
+
+export async function openProject(id: string) {
+  if (id === studio.currentProject?.id) return;
+  const generation = beginProjectGeneration();
+  try {
+    const payload = await jpost(`/api/projects/${id}/open`);
+    if (!isCurrentProject(generation)) return;
+    await switchProject(payload, generation);
+  } catch (error) {
+    if (isCurrentProject(generation)) reportBootError(error);
+  }
+}
+
+export async function renameProject(id: string, name: string) {
+  applyProject(await jpost(`/api/projects/${id}`, { name }, "PATCH"));
+}
+
+export async function deleteProject(id: string) {
+  const generation = beginProjectGeneration();
+  try {
+    const payload = await jpost(`/api/projects/${id}`, undefined, "DELETE");
+    if (!isCurrentProject(generation)) return;
+    await switchProject(payload, generation);
+  } catch (error) {
+    if (isCurrentProject(generation)) reportBootError(error);
+  }
+}

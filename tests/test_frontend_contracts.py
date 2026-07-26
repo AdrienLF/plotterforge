@@ -4,6 +4,50 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).resolve().parents[1]
+API_DIR = ROOT / "frontend/src/lib/api"
+VIEWPORT_DIR = ROOT / "frontend/src/components/viewport"
+
+
+def api_source() -> str:
+    """The whole client API layer as one string.
+
+    It used to be a single api.ts; it is now one module per area under
+    lib/api/, so these assertions ask "somewhere in the API layer" rather than
+    pinning which file a rule ended up in. (The pinning that remains — function
+    shape, statement order — is what phase 11 replaces with real tests.)
+    """
+    parts = [(ROOT / "frontend/src/lib/api.ts").read_text(encoding="utf-8")]
+    parts += [path.read_text(encoding="utf-8") for path in sorted(API_DIR.glob("*.ts"))]
+    return "\n".join(parts)
+
+
+def viewport_source() -> str:
+    parts = [
+        (ROOT / "frontend/src/components/Viewport.svelte").read_text(
+            encoding="utf-8"
+        )
+    ]
+    parts += [
+        path.read_text(encoding="utf-8")
+        for path in sorted(VIEWPORT_DIR.glob("*.svelte"))
+    ]
+    return "\n".join(parts)
+
+
+def function_body(source: str, name: str) -> str | None:
+    """The body of a top-level `export [async] function <name>`, or None."""
+    match = re.search(
+        rf"export (?:async )?function {name}\((?P<signature>.*?)\) \{{\n(?P<body>.*?)\n\}}",
+        source,
+        re.DOTALL,
+    )
+    return None if match is None else match.group("body")
+
+
+def function_signature(source: str, name: str) -> str | None:
+    match = re.search(rf"export (?:async )?function {name}\((?P<signature>.*?)\) \{{\n",
+                      source, re.DOTALL)
+    return None if match is None else match.group("signature")
 
 
 class FrontendContractsTest(unittest.TestCase):
@@ -17,34 +61,24 @@ class FrontendContractsTest(unittest.TestCase):
     # and every e2e spec fails loudly if it stops working.
 
     def test_boot_uses_generation_guards_through_sequential_loads(self):
-        api_ts = (ROOT / "frontend/src/lib/api.ts").read_text(encoding="utf-8")
-        match = re.search(
-            r"async boot\((?P<signature>.*?)\) \{(?P<body>.*?)\n  \},\n\n  applyProject",
-            api_ts,
-            re.DOTALL,
-        )
+        source = api_source()
+        body = function_body(source, "boot")
 
-        self.assertIsNotNone(match)
-        self.assertIn("generation", match.group("signature"))
-        body = match.group("body")
+        self.assertIsNotNone(body)
+        self.assertIn("generation", function_signature(source, "boot"))
         self.assertGreaterEqual(body.count("isCurrentProject(generation)"), 4)
-        self.assertIn("this.selectPfm(studio.pfmId, generation)", body)
-        self.assertIn("this.selectGenerator(studio.generatorId, generation)", body)
-        self.assertIn("this.refreshVersions(generation)", body)
+        self.assertIn("selectPfm(studio.pfmId, generation)", body)
+        self.assertIn("selectGenerator(studio.generatorId, generation)", body)
+        self.assertIn("refreshVersions(generation)", body)
         self.assertIn("return true", body)
 
     def test_switch_project_resets_transient_state_before_boot(self):
-        api_ts = (ROOT / "frontend/src/lib/api.ts").read_text(encoding="utf-8")
-        match = re.search(
-            r"async switchProject\(payload: any(?P<signature>.*?)\) \{(?P<body>.*?)\n  \},",
-            api_ts,
-            re.DOTALL,
-        )
+        body = function_body(api_source(), "switchProject")
 
-        self.assertIsNotNone(match)
-        before_boot, separator, _ = match.group("body").partition("await this.boot(")
+        self.assertIsNotNone(body)
+        before_boot, separator, _ = body.partition("await boot(")
         self.assertTrue(separator)
-        self.assertIn("this.applyProject(payload)", before_boot)
+        self.assertIn("applyProject(payload)", before_boot)
         for reset in (
             "studio.previewSvg = null",
             "studio.stats = null",
@@ -71,7 +105,7 @@ class FrontendContractsTest(unittest.TestCase):
         app = (ROOT / "frontend/src/App.svelte").read_text(encoding="utf-8")
         panel = (ROOT / "frontend/src/components/panels/CompositionPanel.svelte").read_text(encoding="utf-8")
         state = (ROOT / "frontend/src/lib/state.svelte.ts").read_text(encoding="utf-8")
-        api_ts = (ROOT / "frontend/src/lib/api.ts").read_text(encoding="utf-8")
+        api_ts = api_source()
 
         self.assertIn("cavalryPrompt = $state", state)
         self.assertIn("＋ Cavalry", panel)
@@ -86,13 +120,8 @@ class FrontendContractsTest(unittest.TestCase):
         self.assertIn('jpost("/api/cavalry/session", { action })', api_ts)
         self.assertIn('m.t === "cavalry_session"', api_ts)
 
-        decision = re.search(
-            r"async cavalrySession\(.*?\) \{(?P<body>.*?)\n  \},",
-            api_ts,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(decision)
-        body = decision.group("body")
+        body = function_body(api_ts, "cavalrySession")
+        self.assertIsNotNone(body)
         self.assertLess(
             body.index('await jpost("/api/cavalry/session", { action })'),
             body.index("studio.cavalryPrompt = null"),
@@ -140,75 +169,47 @@ class FrontendContractsTest(unittest.TestCase):
             self.assertIn(text, manual)
 
     def test_project_actions_invalidate_older_async_work_and_report_failures(self):
-        api_ts = (ROOT / "frontend/src/lib/api.ts").read_text(encoding="utf-8")
+        api_ts = api_source()
 
         self.assertIn("let projectGeneration = 0", api_ts)
         self.assertIn("function beginProjectGeneration()", api_ts)
         self.assertIn("function isCurrentProject(generation: number)", api_ts)
-        for method, next_method in (
-            ("newProject", "openProject"),
-            ("openProject", "renameProject"),
-            ("deleteProject", "applyComposition"),
-        ):
-            match = re.search(
-                rf"async {method}\(.*?\) \{{(?P<body>.*?)\n  \}},\n\n  (?:async )?{next_method}",
-                api_ts,
-                re.DOTALL,
-            )
-            self.assertIsNotNone(match)
-            self.assertIn("beginProjectGeneration()", match.group("body"))
-            self.assertIn("reportBootError", match.group("body"))
+        for method in ("newProject", "openProject", "deleteProject"):
+            body = function_body(api_ts, method)
+            self.assertIsNotNone(body, method)
+            self.assertIn("beginProjectGeneration()", body)
+            self.assertIn("reportBootError", body)
 
-        switch = re.search(
-            r"async switchProject\(.*?\) \{(?P<body>.*?)\n  \},\n\n  async newProject",
-            api_ts,
-            re.DOTALL,
-        )
+        switch = function_body(api_ts, "switchProject")
         self.assertIsNotNone(switch)
-        self.assertIn("catch", switch.group("body"))
-        self.assertIn("reportBootError", switch.group("body"))
-        self.assertNotIn("throw", switch.group("body"))
+        self.assertIn("catch", switch)
+        self.assertIn("reportBootError", switch)
+        self.assertNotRegex(switch, r"\bthrow\s+")
 
     def test_region_prediction_drops_results_from_an_old_project(self):
-        api_ts = (ROOT / "frontend/src/lib/api.ts").read_text(encoding="utf-8")
-        match = re.search(
-            r"async predictRegion\(.*?\) \{(?P<body>.*?)\n  \},\n\n  async saveRegion",
-            api_ts,
-            re.DOTALL,
-        )
+        body = function_body(api_source(), "predictRegion")
 
-        self.assertIsNotNone(match)
-        body = match.group("body")
-        self.assertIn("const generation = projectGeneration", body)
+        self.assertIsNotNone(body)
+        self.assertIn("const generation = currentGeneration()", body)
         result_guard = body.index("if (!isCurrentProject(generation)) return null")
         self.assertLess(result_guard, body.index("studio.regionDraftMask = j.mask_png"))
         self.assertIn("if (isCurrentProject(generation))", body[body.index("finally"):])
 
     def test_svg_upload_does_not_trigger_plot_estimate(self):
-        api_ts = (ROOT / "frontend/src/lib/api.ts").read_text(encoding="utf-8")
-        match = re.search(
-            r"async uploadSvg\(file: File\) \{(?P<body>.*?)\n  \},",
-            api_ts,
-            re.DOTALL,
-        )
+        body = function_body(api_source(), "uploadSvg")
 
-        self.assertIsNotNone(match)
-        self.assertNotIn("refreshEstimate", match.group("body"))
+        self.assertIsNotNone(body)
+        # The comment naming the rule may mention it; a call would be `refreshEstimate(`.
+        self.assertNotIn("refreshEstimate(", body)
 
     def test_version_load_applies_composition_snapshot_without_reprocessing(self):
-        api_ts = (ROOT / "frontend/src/lib/api.ts").read_text(encoding="utf-8")
-        match = re.search(
-            r"async loadVersion\(.*?\) \{(?P<body>.*?)\n  \},\n\n  exportUrl",
-            api_ts,
-            re.DOTALL,
-        )
+        body = function_body(api_source(), "loadVersion")
 
-        self.assertIsNotNone(match)
-        body = match.group("body")
+        self.assertIsNotNone(body)
         self.assertIn("if (j.composition)", body)
         snapshot_branch, separator, legacy_branch = body.partition("else")
         self.assertTrue(separator)
-        self.assertIn("this.applyComposition(j)", snapshot_branch)
+        self.assertIn("applyComposition(j)", snapshot_branch)
         self.assertIn("studio.processing = false", snapshot_branch)
         self.assertIn('studio.status = "Ready"', snapshot_branch)
         self.assertIn("studio.stats = null", snapshot_branch)
@@ -216,7 +217,7 @@ class FrontendContractsTest(unittest.TestCase):
         self.assertIn("studio.plotProgress = null", snapshot_branch)
         self.assertIn("studio.previewSvg = null", snapshot_branch)
         self.assertIn("const restoredLayer = studio.selectedLayer", snapshot_branch)
-        self.assertIn("await this.restoreGeneratorLayer(restoredLayer)", snapshot_branch)
+        self.assertIn("await restoreGeneratorLayer(restoredLayer)", snapshot_branch)
         self.assertNotIn("this.process()", snapshot_branch)
         # The legacy branch used to call this.process() to replay a
         # snapshot-less version through the whole-image pipeline. That pipeline
@@ -245,7 +246,7 @@ class FrontendContractsTest(unittest.TestCase):
         state = (ROOT / "frontend/src/lib/state.svelte.ts").read_text(encoding="utf-8")
         menu = (ROOT / "frontend/src/components/MenuBar.svelte").read_text(encoding="utf-8")
         panel = (ROOT / "frontend/src/components/panels/CompositionPanel.svelte").read_text(encoding="utf-8")
-        viewport = (ROOT / "frontend/src/components/Viewport.svelte").read_text(encoding="utf-8")
+        viewport = viewport_source()
 
         # showGuides exists alongside showLayerBounds and defaults to on.
         self.assertIn("showLayerBounds = $state(true)", state)
@@ -274,7 +275,7 @@ class FrontendContractsTest(unittest.TestCase):
         self.assertNotIn("snap-v", guide_block[:guide_end])
 
     def test_composition_layer_movement_is_not_clamped_to_page(self):
-        viewport = (ROOT / "frontend/src/components/Viewport.svelte").read_text(encoding="utf-8")
+        viewport = viewport_source()
         placement = (ROOT / "frontend/src/lib/placement.ts").read_text(encoding="utf-8")
 
         # The rule: a layer dragged off the page is not snapped back onto it.
@@ -300,15 +301,10 @@ class FrontendContractsTest(unittest.TestCase):
     def test_layer_generation_sends_the_layers_region_id(self):
         """Was test_process_sends_selected_region_id, against the deleted
         api.process(). Per-layer generation carries the region instead."""
-        api_ts = (ROOT / "frontend/src/lib/api.ts").read_text(encoding="utf-8")
-        match = re.search(
-            r"async generateLayerPathfinding\(.*?\) \{(?P<body>.*?)\n  \},",
-            api_ts,
-            re.DOTALL,
-        )
+        body = function_body(api_source(), "generateLayerPathfinding")
 
-        self.assertIsNotNone(match)
-        self.assertIn("region_id: layer.region_id", match.group("body"))
+        self.assertIsNotNone(body)
+        self.assertIn("region_id: layer.region_id", body)
 
     def test_path_finding_window_exposes_region_controls(self):
         # Region creation lives in the unified floating Path Finding window now,
@@ -321,19 +317,19 @@ class FrontendContractsTest(unittest.TestCase):
         self.assertIn("invertRegion", panel)
 
     def test_viewport_supports_source_region_selection(self):
-        viewport = (ROOT / "frontend/src/components/Viewport.svelte").read_text(encoding="utf-8")
+        viewport = viewport_source()
 
         self.assertIn("region-select-overlay", viewport)
         self.assertIn("api.predictRegion", viewport)
         self.assertIn("regionDraftMask", viewport)
-        self.assertIn("e.button === 2 || e.altKey", viewport)
+        self.assertIn("event.button === 2 || event.altKey", viewport)
 
     def test_layer_style_panel_contract_exists(self):
         app = (ROOT / "frontend/src/App.svelte").read_text(encoding="utf-8")
         panel = (ROOT / "frontend/src/components/panels/LayerStylePanel.svelte").read_text(encoding="utf-8")
         types = (ROOT / "frontend/src/lib/types.ts").read_text(encoding="utf-8")
         state = (ROOT / "frontend/src/lib/state.svelte.ts").read_text(encoding="utf-8")
-        api_ts = (ROOT / "frontend/src/lib/api.ts").read_text(encoding="utf-8")
+        api_ts = api_source()
 
         self.assertIn("LayerStylePanel", app)
         self.assertIn("layerStyleOpen = $state(false)", state)
@@ -372,7 +368,7 @@ class FrontendContractsTest(unittest.TestCase):
         self.assertNotIn("PathFindingPanel", app)
 
     def test_viewport_renders_live_occlusion(self):
-        viewport = (ROOT / "frontend/src/components/Viewport.svelte").read_text(encoding="utf-8")
+        viewport = viewport_source()
 
         # Occlusion is composited live via cheap opaque knockout rects (clipping a
         # huge stippling SVG with clip-path was too slow).
@@ -382,7 +378,7 @@ class FrontendContractsTest(unittest.TestCase):
     def test_shape_field_frontend_state_contract(self):
         types = (ROOT / "frontend/src/lib/types.ts").read_text(encoding="utf-8")
         state = (ROOT / "frontend/src/lib/state.svelte.ts").read_text(encoding="utf-8")
-        api = (ROOT / "frontend/src/lib/api.ts").read_text(encoding="utf-8")
+        api = api_source()
 
         self.assertIn("export interface ShapeLayerT", types)
         self.assertIn("generatorEditor = $state<string | null>(null)", state)
@@ -397,8 +393,8 @@ class FrontendContractsTest(unittest.TestCase):
         self.assertIn("studio.generatorShapeTypes = sch.shape_types ?? []", api)
         self.assertIn("keep.shape_layers = cloneData", api)
         self.assertIn("...cloneData(layer.source.params ?? {})", api)
-        self.assertIn("async restoreGeneratorLayer", api)
-        self.assertIn("await this.restoreGeneratorLayer(studio.selectedLayer)", api)
+        self.assertIn("async function restoreGeneratorLayer", api)
+        self.assertIn("await restoreGeneratorLayer(studio.selectedLayer)", api)
 
     def test_shape_field_dedicated_editor_contract(self):
         panel = (
@@ -434,32 +430,24 @@ class FrontendContractsTest(unittest.TestCase):
             self.assertIn(f'layer.type === "{shape_type}"', editor)
 
     def test_plot_preview_wiring_contract(self):
-        api_ts = (ROOT / "frontend/src/lib/api.ts").read_text(encoding="utf-8")
+        api_ts = api_source()
         playback = (ROOT / "frontend/src/lib/plotPlayback.svelte.ts").read_text(encoding="utf-8")
         panel = (ROOT / "frontend/src/components/panels/PlotterPanel.svelte").read_text(encoding="utf-8")
-        viewport = (ROOT / "frontend/src/components/Viewport.svelte").read_text(encoding="utf-8")
+        viewport = viewport_source()
 
         # API: fetch method + endpoint string, and reset wired into switchProject.
         self.assertIn("fetchPlotPreview", api_ts)
         self.assertIn("/api/plot/preview-paths", api_ts)
-        switch = re.search(
-            r"async switchProject\(payload: any.*?\) \{(?P<body>.*?)\n  \},",
-            api_ts,
-            re.DOTALL,
-        )
+        switch = function_body(api_ts, "switchProject")
         self.assertIsNotNone(switch)
-        self.assertIn("plotPlayback.reset()", switch.group("body"))
+        self.assertIn("plotPlayback.reset()", switch)
 
         # A layer change (visibility/geometry/order) invalidates a loaded preview.
-        apply_comp = re.search(
-            r"applyComposition\(payload: any.*?\) \{(?P<body>.*?)\n  \},",
-            api_ts,
-            re.DOTALL,
-        )
+        apply_comp = function_body(api_ts, "applyComposition")
         self.assertIsNotNone(apply_comp)
-        self.assertIn("plotPlayback.reset()", apply_comp.group("body"))
+        self.assertIn("plotPlayback.reset()", apply_comp)
         # Live cavalry frames must NOT reset the preview (they'd nuke it each frame).
-        self.assertIn("this.applyComposition(j, false)", api_ts)
+        self.assertIn("applyComposition(j, false)", api_ts)
 
         # Playback engine exports the singleton and its controls.
         self.assertIn("export const plotPlayback", playback)
