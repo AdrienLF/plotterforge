@@ -121,9 +121,6 @@ def create_segmentation_routes(deps: SegmentationRouteDeps) -> Blueprint:
         f = request.files.get('file')
         if not f:
             return jsonify(error='No file'), 400
-        layer_kind = str(request.form.get('layer_kind') or 'raster')
-        if layer_kind not in ('raster', 'pathfinding'):
-            return jsonify(error='Unknown image layer kind'), 400
         data = f.read()
         try:
             data, w, h = _normalize_image_orientation(data)
@@ -144,13 +141,6 @@ def create_segmentation_routes(deps: SegmentationRouteDeps) -> Blueprint:
                 source={'filename': f.filename,
                         'natural_width': w, 'natural_height': h},
             )
-            if layer_kind == 'pathfinding':
-                # Importing from the path-finding chooser creates the target
-                # itself. Creating a raster and then cloning it into a second
-                # layer made one user action visibly add two layers.
-                layer.kind = 'pathfinding'
-                layer.display_mode = 'pathfinding'
-                layer.source['raster_source_layer_id'] = layer.id
             layer.x = ix + (iw - w_mm) / 2
             layer.y = iy + (ih - h_mm) / 2
             project.set_layer_image(layer, data, f.filename)

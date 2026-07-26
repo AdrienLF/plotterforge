@@ -209,16 +209,15 @@
     rasterSourceBusy = true;
     let imported = false;
     try {
-      // This upload is the new path-finding layer. Do not first add a raster
-      // layer and then clone it: one chooser action must create one layer.
-      const payload = await api.uploadImage(file, {
-        layerKind: "pathfinding",
-      });
+      // The imported raster layer is itself the path-finding target: it owns
+      // the image, so path finding runs on it directly. Cloning it into a
+      // second layer made one chooser action visibly add two layers.
+      const payload = await api.uploadImage(file);
       imported = true;
       const layerId = payload?.layer_id ?? studio.composition.selected_layer_id;
       const layer = studio.composition.layers.find(({ id }) => id === layerId);
-      if (!layerId || layer?.kind !== "pathfinding") {
-        throw new Error("Imported path-finding layer is missing");
+      if (!layerId || !layer?.image_path) {
+        throw new Error("Imported raster layer is missing");
       }
       finishPathfindingLayerCreation();
     } catch (error) {

@@ -35,16 +35,6 @@ class ImageApiTest(unittest.TestCase):
             content_type="multipart/form-data",
         )
 
-    def _upload_as_pathfinding(self):
-        return self.client.post(
-            "/api/image",
-            data={
-                "file": (io.BytesIO(self._png_bytes()), "sample.png"),
-                "layer_kind": "pathfinding",
-            },
-            content_type="multipart/form-data",
-        )
-
     def test_upload_returns_image_url_not_embedded_data_url(self):
         response = self._upload()
 
@@ -83,18 +73,24 @@ class ImageApiTest(unittest.TestCase):
             self.assertEqual(served.size, (3, 2))
         raster.close()
 
-    def test_pathfinding_upload_creates_one_self_owned_layer(self):
-        payload = self._upload_as_pathfinding().get_json()
+    def test_import_creates_exactly_one_self_owned_displayable_layer(self):
+        """One import is one layer, and that layer is the path-finding target.
+
+        It stays ``raster`` kind because it owns its image: that is what lets
+        the canvas draw the photo and the style panel offer Raster/Paths/Both.
+        A ``pathfinding`` kind here is a vector-only layer whose pixels belong
+        to somebody else, which hid both.
+        """
+        payload = self._upload().get_json()
 
         layers = payload["composition"]["layers"]
         self.assertEqual(len(layers), 1)
         layer = layers[0]
         self.assertEqual(layer["id"], payload["layer_id"])
-        self.assertEqual(layer["kind"], "pathfinding")
-        self.assertEqual(layer["display_mode"], "pathfinding")
-        self.assertEqual(
-            layer["source"]["raster_source_layer_id"], layer["id"]
-        )
+        self.assertEqual(layer["kind"], "raster")
+        self.assertEqual(layer["display_mode"], "raster")
+        # Self-owned: no borrowed source, so nothing to point at.
+        self.assertNotIn("raster_source_layer_id", layer["source"])
         self.assertIn(layer["id"], layer["image_path"])
         self.assertEqual(
             server.SESSION.project.source_layer_id, layer["id"]
@@ -103,24 +99,8 @@ class ImageApiTest(unittest.TestCase):
             (server.SESSION.project.dir / layer["image_path"]).is_file()
         )
 
-    def test_image_upload_rejects_an_unknown_layer_kind_without_mutation(self):
-        response = self.client.post(
-            "/api/image",
-            data={
-                "file": (io.BytesIO(self._png_bytes()), "sample.png"),
-                "layer_kind": "generator",
-            },
-            content_type="multipart/form-data",
-        )
-
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(
-            response.get_json()["error"], "Unknown image layer kind"
-        )
-        self.assertEqual(server.SESSION.project.composition.layers, [])
-
-    def test_deleting_a_direct_pathfinding_import_removes_its_raster(self):
-        payload = self._upload_as_pathfinding().get_json()
+    def test_deleting_an_imported_layer_removes_its_raster(self):
+        payload = self._upload().get_json()
         layer_id = payload["layer_id"]
         image_path = (
             server.SESSION.project.dir

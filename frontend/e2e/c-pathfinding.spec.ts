@@ -37,7 +37,7 @@ test("C1: add path finding asks for a raster when the document has none", async 
   ).toEqual([]);
 });
 
-test("C1b: importing from the no-raster prompt creates exactly one owned path-finding layer", async ({
+test("C1b: importing from the no-raster prompt creates exactly one displayable layer", async ({
   page,
   request,
   baseURL,
@@ -69,16 +69,19 @@ test("C1b: importing from the no-raster prompt creates exactly one owned path-fi
     baseURL!,
     (candidate) =>
       candidate.layers.length === 1 &&
-      candidate.layers.at(-1)?.kind === "pathfinding",
+      candidate.layers.at(-1)?.kind === "raster",
     "wait for the imported path-finding layer",
   );
   const [pathfinding] = composition.layers;
-  expect(pathfinding.source.raster_source_layer_id).toBe(pathfinding.id);
   expect(pathfinding.image_path).toContain(pathfinding.id);
-  expect(pathfinding.display_mode).toBe("pathfinding");
+  // It owns its pixels, so it renders them and offers all three display modes.
+  expect(pathfinding.display_mode).toBe("raster");
   await expect(page.locator(".layer")).toHaveCount(1);
   await expect(page.locator(".layer", { hasText: "sample" })).toHaveCount(1);
   expect(cloneRequests, "a direct import must not create a second clone").toBe(0);
+  await expect(
+    page.locator('[aria-label="Layer style"]').getByRole("button", { name: "Both" }),
+  ).toBeVisible();
 
   // Applying path finding updates that same layer; it must not introduce a
   // delayed duplicate after the dialog has already closed.
@@ -175,15 +178,14 @@ test("C1d: an existing-raster prompt can import a new raster instead", async ({
   const composition = await waitForComposition(
     request,
     baseURL!,
-    (candidate) =>
-      candidate.layers.length === 2 &&
-      candidate.layers.at(-1)?.kind === "pathfinding",
+    (candidate) => candidate.layers.length === 2,
     "wait for one newly imported path-finding layer",
   );
   const pathfinding = composition.layers[1];
   expect(pathfinding.id).not.toBe(existingId);
-  expect(pathfinding.source.raster_source_layer_id).toBe(pathfinding.id);
-  expect(composition.layers.filter((layer) => layer.kind === "pathfinding")).toHaveLength(1);
+  expect(pathfinding.kind).toBe("raster");
+  // Importing a new raster targets that import, never the existing layer.
+  expect(pathfinding.source.raster_source_layer_id).toBeUndefined();
   await expect(page.locator(".layer")).toHaveCount(2);
 });
 
