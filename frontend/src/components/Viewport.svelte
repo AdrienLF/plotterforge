@@ -66,9 +66,7 @@
   }));
   const sourceMode = $derived(
     !!studio.imageUrl &&
-      (studio.regionSelecting ||
-        !!studio.fieldPaint ||
-        !studio.composition.layers.length),
+      (studio.regionSelecting || !!studio.fieldPaint),
   );
   const sourceRect = $derived.by<SourceRect>(() => {
     const imageWidth = studio.imageW || page.w;
@@ -289,7 +287,9 @@
           <PlotPlaybackOverlay {page} pxPerMm={PX_PER_MM} />
         {/if}
       {:else}
-        <div class="placeholder">Import an image to begin</div>
+        <div class="placeholder">
+          {studio.imageUrl ? "Add or import a layer to begin" : "Import an image to begin"}
+        </div>
       {/if}
     </div>
   </div>

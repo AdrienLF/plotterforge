@@ -89,6 +89,38 @@ test("F7: duplicate and delete layer", async ({ page, request, baseURL }) => {
   await expect(page.locator(".layer").first()).not.toContainText("copy");
 });
 
+test("deleting the last raster layer leaves an empty canvas", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  await freshProject(request, baseURL!, "E2E delete final raster");
+  await request.post(`${baseURL}/api/image`, {
+    multipart: {
+      file: {
+        name: "sample.png",
+        mimeType: "image/png",
+        buffer: readFileSync(join(ASSETS, "sample.png")),
+      },
+    },
+  });
+  await gotoApp(page);
+
+  await expect(page.locator(".layer")).toHaveCount(1);
+  await expect(page.locator(".layer-raster")).toBeVisible();
+  await page.locator(".layer").locator('button[title="Delete"]').click();
+
+  await expect(page.locator(".layer")).toHaveCount(0);
+  await expect(page.locator(".source-frame")).toHaveCount(0);
+  await expect(page.locator(".page .placeholder")).toHaveText(
+    "Add or import a layer to begin",
+  );
+
+  // Deleting the layer does not discard the project-level source image: it
+  // remains available for an explicit region-selection or field-paint flow.
+  expect((await request.get(`${baseURL}/api/source-image`)).ok()).toBeTruthy();
+});
+
 // F3: X/Y numeric inputs move the layer without forcing it back onto the page.
 test("F3: layer position persists beyond the page boundary", async ({ page, request, baseURL }) => {
   const id = await setupOneLayer(request, baseURL!, "E2E F3");
