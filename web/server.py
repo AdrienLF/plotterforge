@@ -1568,28 +1568,23 @@ def api_pen_library(name):
 def api_versions():
     if request.method == 'POST':
         data = request.json or {}
-        # Composition-first: a version snapshots the whole visible page
-        # (layers + geometry). The single-drawing path only remains for the
-        # legacy pipeline when no composition exists.
+        # A version snapshots the visible page — layers plus geometry. There is
+        # no longer a second shape for the old single-Drawing pipeline: what you
+        # can see is what gets saved, so hiding every layer means there is
+        # nothing to snapshot rather than a version of invisible content.
         svg = _ensure_current_svg() if _composition_has_visible_layers() else None
-        if svg is not None:
-            polylines = svg_to_polylines(
-                svg, {**cfg, 'reordering': 'none'}, respect_stop=False
-            )
-            if not polylines:
-                return jsonify(error='Nothing to save — process a drawing first'), 400
-            thumbnail = render_polyline_thumbnail(polylines)
-            v = SESSION.project.add_version(
-                None,
-                name=data.get('name', ''),
-                notes=data.get('notes', ''),
-                thumbnail=thumbnail,
-            )
-        elif SESSION.drawing is not None:
-            v = SESSION.project.add_version(SESSION.drawing, name=data.get('name', ''),
-                                     notes=data.get('notes', ''))
-        else:
+        if svg is None:
             return jsonify(error='Nothing to save — process a drawing first'), 400
+        polylines = svg_to_polylines(
+            svg, {**cfg, 'reordering': 'none'}, respect_stop=False
+        )
+        if not polylines:
+            return jsonify(error='Nothing to save — process a drawing first'), 400
+        v = SESSION.project.add_version(
+            render_polyline_thumbnail(polylines),
+            name=data.get('name', ''),
+            notes=data.get('notes', ''),
+        )
         return jsonify(ok=True, version=v.to_dict())
     return jsonify(versions=[v.to_dict() for v in SESSION.project.versions])
 

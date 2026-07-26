@@ -22,10 +22,9 @@ from PIL import Image
 
 from .composition import Composition
 from .canvas import DrawingArea
-from .geometry import Drawing
 from .pens import DrawingSet
 from .regions import Region, apply_mask_to_alpha
-from .versioning import Version, render_thumbnail
+from .versioning import Version
 
 WORKSPACE = Path.home() / ".plotterforge"
 _LEGACY_WORKSPACE = Path.home() / ".plotter_studio"
@@ -430,27 +429,28 @@ class Project:
     # ── versions ─────────────────────────────────────────────────────────────
     def add_version(
         self,
-        drawing: Drawing | None,
+        thumbnail: Image.Image,
         name: str = "",
         notes: str = "",
-        *,
-        thumbnail: Image.Image | None = None,
     ) -> Version:
+        """Snapshot the composition, its settings, and a preview of the page.
+
+        Versions used to come in two shapes: a composition snapshot, or — from
+        the single-Drawing pipeline — settings plus a thumbnail and nothing to
+        restore. Only the first is produced now. Versions saved in the old shape
+        still load; see load_version, which restores settings alone when a
+        version carries no snapshot.
+        """
         self.ensure_dirs()
         vid = uuid.uuid4().hex[:8]
         vdir = self.versions_dir / vid
         vdir.mkdir(parents=True, exist_ok=True)
-        if drawing is None and thumbnail is None:
-            raise ValueError("A drawing or thumbnail is required")
-        thumb = thumbnail if thumbnail is not None else render_thumbnail(drawing)
-        thumb.save(vdir / "thumb.png")
-        composition_snapshot = ""
-        if drawing is None:
-            composition_snapshot = f"versions/{vid}/composition.json"
-            (self.dir / composition_snapshot).write_text(
-                json.dumps(self.composition.to_dict(include_svg=True), indent=2),
-                encoding="utf-8",
-            )
+        thumbnail.save(vdir / "thumb.png")
+        composition_snapshot = f"versions/{vid}/composition.json"
+        (self.dir / composition_snapshot).write_text(
+            json.dumps(self.composition.to_dict(include_svg=True), indent=2),
+            encoding="utf-8",
+        )
         v = Version(
             id=vid,
             name=name or self.pfm_id.replace("_", " ").title(),

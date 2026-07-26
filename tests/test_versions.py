@@ -100,6 +100,37 @@ class VersionApiTest(unittest.TestCase):
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.get_json()["error"], "Nothing to save — process a drawing first")
 
+    def test_hidden_layers_save_nothing_rather_than_invisible_content(self):
+        """A version is a snapshot of the visible page.
+
+        The old single-Drawing fallback would happily snapshot the last generated
+        Drawing when the composition had nothing visible, so hiding every layer
+        and saving produced a version whose thumbnail showed work the user had
+        deliberately hidden — and which carried no composition to restore.
+        """
+        layer = self.add_generator_layer()
+        layer.visible = False
+        server.SESSION.project.save_composition_layers()
+        server._sync_current_svg_from_composition()
+
+        response = self.client.post("/api/versions", json={"name": "Hidden"})
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.get_json()["error"],
+                         "Nothing to save — process a drawing first")
+        self.assertEqual(server.SESSION.project.versions, [])
+
+    def test_every_saved_version_carries_a_restorable_snapshot(self):
+        self.add_generator_layer()
+
+        for name in ("first", "second"):
+            with self.subTest(name=name):
+                version = self.client.post(
+                    "/api/versions", json={"name": name}).get_json()["version"]
+                self.assertTrue(
+                    version["composition_snapshot"],
+                    "a version with nothing to restore is not worth saving")
+
     def test_generator_version_thumbnail_ignores_plot_cancellation(self):
         self.add_generator_layer()
         server._stop_event.set()
