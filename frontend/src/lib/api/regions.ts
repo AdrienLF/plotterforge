@@ -186,6 +186,7 @@ export async function uploadImage(file: File) {
     const j = (await r.json()) as {
       image_url?: string;
       data_url?: string;
+      layer_id?: string;
       name: string;
       width: number;
       height: number;
@@ -204,6 +205,7 @@ export async function uploadImage(file: File) {
     if (j.composition) applyComposition({ composition: j.composition });
     studio.status = "Ready";
     pushLog(`Loaded image ${j.name} (${j.width}×${j.height})`);
+    return j;
   } catch (e) {
     reportError("Image load error", e);
     throw e;

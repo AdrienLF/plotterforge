@@ -1,6 +1,6 @@
 import { readFileSync } from "fs";
 import { join } from "path";
-import { test, expect, ASSETS, freshProject, gotoApp } from "./fixtures";
+import { test, expect, ASSETS, freshProject, gotoApp, addPathfindingLayer } from "./fixtures";
 
 /** Create a project with a generated spiral layer and return composition data. */
 async function setupLayerProject(request: any, baseURL: string, name: string) {
@@ -10,7 +10,7 @@ async function setupLayerProject(request: any, baseURL: string, name: string) {
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL);
   const layerId: string = add.composition.layers.at(-1).id;
   await request.post(`${baseURL}/api/composition/layers/${layerId}/pathfinding/generate`, {
     data: { pfm_id: "spiral", params: {} },
@@ -72,7 +72,7 @@ test("J5: export SVG latency for a multi-layer drawing", async ({ request, baseU
   });
   // Two layers with moderate density for a "heavy" export fixture.
   for (const pfm of ["voronoi_stippling", "hatch"] as const) {
-    const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+    const add = await addPathfindingLayer(request, baseURL!);
     const lid: string = add.composition.layers.at(-1).id;
     await request.post(`${baseURL}/api/composition/layers/${lid}/pathfinding/generate`, {
       data: { pfm_id: pfm, params: pfm === "voronoi_stippling" ? { point_density: 500 } : {} },

@@ -1,12 +1,19 @@
 <script lang="ts">
   import { api } from "../../lib/api";
   import { anchorOffset, effectiveBounds } from "../../lib/sceneGeometry";
-  import { studio } from "../../lib/state.svelte";
+  import { reportError, studio } from "../../lib/state.svelte";
   import type { CompositionLayerT } from "../../lib/types";
   import LayerThumbnail from "./LayerThumbnail.svelte";
   import NumStep from "../NumStep.svelte";
 
   const layersTopFirst = $derived([...studio.composition.layers].reverse());
+  const rasterSources = $derived(
+    studio.composition.layers.filter((layer) => !!layer.image_path),
+  );
+  let rasterSourceDialogOpen = $state(false);
+  let rasterSourceId = $state("");
+  let rasterImportInput: HTMLInputElement;
+  let rasterSourceBusy = $state(false);
 
   // Describe the workflow that owns this layer instead of labelling every kind
   // as path finding. Empty generator layers already have a generator identity,
@@ -138,12 +145,79 @@
     studio.step = "generate";
   }
 
-  // Create an empty path-finding layer and open the Path Finding window on it.
-  async function addPfLayer() {
-    await api.addPathfindingLayer(studio.selectedRegionId);
+  // Path finding cannot exist without a raster. Opening the chooser first also
+  // removes the old ambiguity where the server silently used the last import.
+  function addPfLayer() {
+    const selected = studio.composition.layers.find(
+      (layer) =>
+        layer.id === studio.composition.selected_layer_id && !!layer.image_path,
+    );
+    rasterSourceId = selected?.id ?? rasterSources.at(-1)?.id ?? "";
+    rasterSourceDialogOpen = true;
+  }
+
+  function closeRasterSourceDialog() {
+    if (!rasterSourceBusy) rasterSourceDialogOpen = false;
+  }
+
+  function matchingRegionId(sourceLayerId: string) {
+    return studio.selectedRegion?.source_layer_id === sourceLayerId
+      ? studio.selectedRegion.id
+      : null;
+  }
+
+  async function createPathfindingLayer(sourceLayerId: string) {
+    await api.addPathfindingLayer(
+      sourceLayerId,
+      matchingRegionId(sourceLayerId),
+    );
+    rasterSourceDialogOpen = false;
     const id = studio.composition.selected_layer_id;
     studio.layerStyleOpen = true;
-    if (id) void api.loadLayerStyleSchema(studio.selectedLayer?.pathfinding_style?.pfm_id || studio.pfmId);
+    if (id) {
+      void api.loadLayerStyleSchema(
+        studio.selectedLayer?.pathfinding_style?.pfm_id || studio.pfmId,
+      );
+    }
+  }
+
+  async function useRasterSource() {
+    if (!rasterSourceId || rasterSourceBusy) return;
+    rasterSourceBusy = true;
+    try {
+      await createPathfindingLayer(rasterSourceId);
+    } catch (error) {
+      reportError("Create path-finding layer", error);
+    } finally {
+      rasterSourceBusy = false;
+    }
+  }
+
+  function importRasterSource() {
+    if (!rasterSourceBusy) rasterImportInput.click();
+  }
+
+  async function onRasterImport(event: Event) {
+    const input = event.target as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!file || rasterSourceBusy) return;
+    rasterSourceBusy = true;
+    let imported = false;
+    try {
+      const payload = await api.uploadImage(file);
+      imported = true;
+      const sourceLayerId =
+        payload?.layer_id ?? studio.composition.selected_layer_id;
+      if (!sourceLayerId) throw new Error("Imported raster layer is missing");
+      await createPathfindingLayer(sourceLayerId);
+    } catch (error) {
+      // uploadImage already reports image decoding/upload failures. Errors
+      // after a successful import belong to path-finding layer creation.
+      if (imported) reportError("Create path-finding layer", error);
+    } finally {
+      rasterSourceBusy = false;
+    }
   }
 
   // Select an existing layer and (re)open the Path Finding window on it.
@@ -177,6 +251,13 @@
     await api.clearMask(id);
   }
 </script>
+
+<svelte:window
+  onkeydown={(event) =>
+    event.key === "Escape" &&
+    rasterSourceDialogOpen &&
+    closeRasterSourceDialog()}
+/>
 
 <div class="composition col">
   <div class="topbar">
@@ -351,6 +432,100 @@
   {/if}
 </div>
 
+{#if rasterSourceDialogOpen}
+  <div class="modal-backdrop">
+    <div
+      class="raster-source-dialog"
+      role="dialog"
+      aria-modal="true"
+      aria-label={rasterSources.length
+        ? "Choose raster source"
+        : "Add a raster source"}
+    >
+      {#if rasterSources.length}
+        <h3>Choose a raster source</h3>
+        <p>
+          Import a new raster, or use the raster owned by another layer.
+        </p>
+        <div class="source-list" role="radiogroup" aria-label="Raster source layer">
+          {#each [...rasterSources].reverse() as source (source.id)}
+            <label class:selected={rasterSourceId === source.id}>
+              <input
+                type="radio"
+                name="raster-source"
+                value={source.id}
+                checked={rasterSourceId === source.id}
+                onchange={() => (rasterSourceId = source.id)}
+                disabled={rasterSourceBusy}
+                aria-label={source.name}
+              />
+              <span
+                class="source-preview"
+                style={`aspect-ratio: ${studio.composition.page.width} / ${studio.composition.page.height}`}
+              >
+                <img
+                  src={`/api/composition/layers/${source.id}/thumbnail?v=${encodeURIComponent(source.image_path)}`}
+                  alt=""
+                />
+              </span>
+              <span class="source-copy">
+                <strong>{source.name}</strong>
+                <small>
+                  {source.kind === "raster"
+                    ? "Raster layer"
+                    : "Raster owned by path-finding layer"}
+                </small>
+              </span>
+            </label>
+          {/each}
+        </div>
+        <div class="modal-actions">
+          <button
+            class="primary"
+            disabled={!rasterSourceId || rasterSourceBusy}
+            onclick={useRasterSource}
+          >
+            {rasterSourceBusy ? "Adding…" : "Use selected raster"}
+          </button>
+          <button disabled={rasterSourceBusy} onclick={importRasterSource}>
+            Import new raster…
+          </button>
+          <button disabled={rasterSourceBusy} onclick={closeRasterSourceDialog}>
+            Cancel
+          </button>
+        </div>
+      {:else}
+        <h3>Add a raster source?</h3>
+        <p>
+          Path finding needs a raster, but this document does not have one.
+          Would you like to import one now?
+        </p>
+        <div class="modal-actions">
+          <button
+            class="primary"
+            disabled={rasterSourceBusy}
+            onclick={importRasterSource}
+          >
+            {rasterSourceBusy ? "Importing…" : "Import raster…"}
+          </button>
+          <button disabled={rasterSourceBusy} onclick={closeRasterSourceDialog}>
+            Cancel
+          </button>
+        </div>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+<input
+  bind:this={rasterImportInput}
+  data-purpose="pathfinding-raster"
+  type="file"
+  accept="image/*"
+  onchange={onRasterImport}
+  style="display:none"
+/>
+
 <style>
   .composition {
     gap: 10px;
@@ -505,5 +680,97 @@
     color: var(--text-dim);
     font-size: 10px;
     line-height: 1.4;
+  }
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 70;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    background: rgb(0 0 0 / 55%);
+  }
+  .raster-source-dialog {
+    width: min(420px, 100%);
+    max-height: min(620px, calc(100vh - 40px));
+    overflow: auto;
+    padding: 18px;
+    border: 1px solid var(--line);
+    background: var(--panel);
+    box-shadow: 0 8px 32px rgb(0 0 0 / 50%);
+  }
+  .raster-source-dialog h3 {
+    margin: 0 0 8px;
+    font-size: 15px;
+  }
+  .raster-source-dialog > p {
+    margin: 0 0 14px;
+    color: var(--text-dim);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .source-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-bottom: 14px;
+  }
+  .source-list label {
+    display: grid;
+    grid-template-columns: 18px 48px minmax(0, 1fr);
+    gap: 9px;
+    align-items: center;
+    padding: 7px;
+    border: 1px solid var(--line);
+    background: var(--panel-2);
+    cursor: pointer;
+  }
+  .source-list label.selected {
+    border-color: var(--accent);
+    background: #263346;
+  }
+  .source-list input {
+    width: auto;
+    margin: 0;
+  }
+  .source-preview {
+    position: relative;
+    width: 48px;
+    overflow: hidden;
+    border: 1px solid var(--line);
+    border-radius: 3px;
+    background: #fff;
+  }
+  .source-preview img {
+    position: absolute;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+  }
+  .source-copy {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .source-copy strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 12px;
+  }
+  .source-copy small {
+    color: var(--text-dim);
+    font-size: 10px;
+  }
+  .modal-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .modal-actions button {
+    padding: 7px;
   }
 </style>

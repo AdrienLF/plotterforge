@@ -114,6 +114,7 @@ class RegionsApiTest(unittest.TestCase):
             content_type="multipart/form-data",
         )
         self.assertEqual(response.status_code, 200)
+        return response.get_json()
 
     def test_segmentation_predict_and_save_region(self):
         self._upload_image()
@@ -148,8 +149,11 @@ class RegionsApiTest(unittest.TestCase):
     def test_generate_rejects_missing_region(self):
         """Repointed from the deleted /api/process. Per-layer generation now
         carries the same guard."""
-        self._upload_image()
-        add = self.client.post("/api/composition/add-layer", json={})
+        upload = self._upload_image()
+        add = self.client.post(
+            "/api/composition/add-layer",
+            json={"source_layer_id": upload["layer_id"]},
+        )
         layer_id = add.get_json()["composition"]["layers"][-1]["id"]
 
         response = self.client.post(
@@ -188,7 +192,10 @@ class SmartRegionLayerApiTest(unittest.TestCase):
         self._tmp.cleanup()
 
     def _add_pathfinding(self, name, region_id=None):
-        data = {"name": name}
+        data = {
+            "name": name,
+            "source_layer_id": server.SESSION.project.source_layer_id,
+        }
         if region_id is not None:
             data["region_id"] = region_id
         response = self.client.post("/api/composition/add-layer", json=data)
@@ -310,7 +317,13 @@ class SmartRegionLayerApiTest(unittest.TestCase):
 
     def test_add_layer_endpoint_creates_empty_pathfinding_layer(self):
         before = len(server.SESSION.project.composition.layers)
-        response = self.client.post("/api/composition/add-layer", json={})
+        response = self.client.post(
+            "/api/composition/add-layer",
+            json={
+                "source_layer_id":
+                    server.SESSION.project.source_layer_id,
+            },
+        )
 
         self.assertEqual(response.status_code, 200)
         payload = response.get_json()

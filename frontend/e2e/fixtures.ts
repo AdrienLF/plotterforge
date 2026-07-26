@@ -160,6 +160,28 @@ export async function getComposition(request: APIRequestContext, baseURL: string
   return json.composition;
 }
 
+/** API setup helper: create a path-finding layer with an explicit raster owner. */
+export async function addPathfindingLayer(
+  request: APIRequestContext,
+  baseURL: string,
+  data: Record<string, unknown> = {},
+) {
+  const composition = await getComposition(request, baseURL);
+  const topFirst = [...composition.layers].reverse();
+  const source =
+    topFirst.find((layer) => layer.kind === "raster" && !!layer.image_path) ??
+    topFirst.find((layer) => !!layer.image_path);
+  expect(source, "path-finding setup requires a raster layer").toBeTruthy();
+  const response = await request.post(`${baseURL}/api/composition/add-layer`, {
+    data: {
+      ...data,
+      source_layer_id: data.source_layer_id ?? source!.id,
+    },
+  });
+  expect(response.ok(), "create path-finding layer").toBeTruthy();
+  return response.json();
+}
+
 /** Poll the backend composition until it meets a caller-provided condition. */
 export async function waitForComposition(
   request: APIRequestContext,
@@ -198,9 +220,10 @@ export async function waitForGeneratedLayer(
 
 /** Import a raster and create the selected path-finding layer used by generation journeys. */
 export async function importImage(page: Page, file: string) {
-  await page.locator('input[type="file"]').setInputFiles(file);
+  await page.locator('input[data-purpose="document-import"]').setInputFiles(file);
   await expect(page.locator(".menubar")).toContainText(basename(file), { timeout: 15_000 });
   await page.locator('button[data-tour="add-pf"]').click();
+  await page.getByRole("button", { name: "Use selected raster" }).click();
   await expect(page.locator('button[title="Regenerate selected layer"]')).toBeEnabled({ timeout: 15_000 });
 }
 

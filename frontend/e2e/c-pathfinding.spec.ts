@@ -1,36 +1,155 @@
 import { readFileSync } from "fs";
 import { join } from "path";
-import { test, expect, ASSETS, freshProject, gotoApp, waitForReady } from "./fixtures";
+import {
+  addPathfindingLayer,
+  test,
+  expect,
+  ASSETS,
+  freshProject,
+  gotoApp,
+  waitForComposition,
+  waitForReady,
+} from "./fixtures";
 
-// C1: "＋ Path finding" creates an empty layer, opens the editor, and the layer is stale.
-test("C1: add path-finding layer creates stale layer and opens editor", async ({ page, request, baseURL }) => {
+// C1: path finding never creates a source-less layer.
+test("C1: add path finding asks for a raster when the document has none", async ({
+  page,
+  request,
+  baseURL,
+}) => {
   await freshProject(request, baseURL!, "E2E C1");
   await gotoApp(page);
 
-  const before = await page.locator(".layer").count();
+  await page.getByRole("button", { name: "＋ Path finding" }).click();
+  const dialog = page.getByRole("dialog", { name: "Add a raster source" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("this document does not have one");
+  await expect(dialog.getByRole("button", { name: "Import raster…" })).toBeVisible();
+
+  // Merely asking cannot mutate the document, and cancelling leaves it empty.
+  await expect(page.locator(".layer")).toHaveCount(0);
+  await expect(page.locator('[aria-label="Layer style"]')).toHaveCount(0);
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await expect(dialog).toHaveCount(0);
+  expect(
+    (await request.get(`${baseURL}/api/composition`).then((r) => r.json()))
+      .composition.layers,
+  ).toEqual([]);
+});
+
+test("C1b: importing from the no-raster prompt creates an owned source and path-finding layer", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  await freshProject(request, baseURL!, "E2E C1 import raster");
+  await gotoApp(page);
 
   await page.getByRole("button", { name: "＋ Path finding" }).click();
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "Import raster…" }).click(),
+  ]);
+  await chooser.setFiles(join(ASSETS, "sample.png"));
 
-  // A new layer appears in the composition list.
-  await expect(page.locator(".layer")).toHaveCount(before + 1, { timeout: 10_000 });
+  await expect(page.locator('[aria-label="Layer style"]')).toBeVisible({
+    timeout: 15_000,
+  });
+  const composition = await waitForComposition(
+    request,
+    baseURL!,
+    (candidate) =>
+      candidate.layers.length === 2 &&
+      candidate.layers.at(-1)?.kind === "pathfinding",
+    "wait for imported raster and its path-finding layer",
+  );
+  const raster = composition.layers[0];
+  const pathfinding = composition.layers[1];
+  expect(raster.kind).toBe("raster");
+  expect(pathfinding.source.raster_source_layer_id).toBe(raster.id);
+  expect(pathfinding.image_path).not.toBe(raster.image_path);
+  expect(pathfinding.image_path).not.toBe("");
+});
 
-  // The LayerStylePanel (floating PF editor) opens automatically.
-  // UX: the editor is the right entry point — a new user can start immediately.
-  await expect(page.locator('[aria-label="Layer style"]')).toBeVisible();
-  await expect(page.locator(".display .paths-only")).toHaveText("Paths only");
-  await expect(page.locator(".display button")).toHaveCount(0);
+test("C1c: existing rasters are listed and the chosen layer is cloned", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  await freshProject(request, baseURL!, "E2E C1 choose raster");
+  const bytes = readFileSync(join(ASSETS, "sample.png"));
+  const firstUpload = await request.post(`${baseURL}/api/image`, {
+    multipart: {
+      file: { name: "first.png", mimeType: "image/png", buffer: bytes },
+    },
+  });
+  const secondUpload = await request.post(`${baseURL}/api/image`, {
+    multipart: {
+      file: { name: "second.png", mimeType: "image/png", buffer: bytes },
+    },
+  });
+  const firstId = (await firstUpload.json()).layer_id;
+  const secondId = (await secondUpload.json()).layer_id;
+  await gotoApp(page);
 
-  // The status shows "stale" (no pathfinding has run yet).
-  await expect(page.locator(".layer-style em.dirty")).toBeVisible();
+  await page.getByRole("button", { name: "＋ Path finding" }).click();
+  const dialog = page.getByRole("dialog", { name: "Choose raster source" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByRole("radio", { name: "first" })).toBeVisible();
+  await expect(dialog.getByRole("radio", { name: "second" })).toBeChecked();
+  await dialog.getByRole("radio", { name: "first" }).check();
+  await dialog.getByRole("button", { name: "Use selected raster" }).click();
 
-  // An SVG document shell is still empty: it gets the subtle transparency
-  // treatment and is not mounted as a misleading vector image.
-  const thumbnail = page.locator(".layer-thumbnail");
-  await expect(thumbnail).toHaveClass(/empty/);
-  await expect(thumbnail.locator(".vector-thumbnail")).toHaveCount(0);
-  expect(
-    await thumbnail.evaluate((element) => getComputedStyle(element).backgroundImage),
-  ).not.toBe("none");
+  const composition = await waitForComposition(
+    request,
+    baseURL!,
+    (candidate) => candidate.layers.length === 3,
+    "wait for layer cloned from the chosen raster",
+  );
+  const pathfinding = composition.layers.at(-1)!;
+  expect(pathfinding.kind).toBe("pathfinding");
+  expect(pathfinding.source.raster_source_layer_id).toBe(firstId);
+  expect(pathfinding.source.raster_source_layer_id).not.toBe(secondId);
+});
+
+test("C1d: an existing-raster prompt can import a new raster instead", async ({
+  page,
+  request,
+  baseURL,
+}) => {
+  await freshProject(request, baseURL!, "E2E C1 import another raster");
+  const existingUpload = await request.post(`${baseURL}/api/image`, {
+    multipart: {
+      file: {
+        name: "existing.png",
+        mimeType: "image/png",
+        buffer: readFileSync(join(ASSETS, "sample.png")),
+      },
+    },
+  });
+  const existingId = (await existingUpload.json()).layer_id;
+  await gotoApp(page);
+
+  await page.getByRole("button", { name: "＋ Path finding" }).click();
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "Import new raster…" }).click(),
+  ]);
+  await chooser.setFiles(join(ASSETS, "sample.png"));
+
+  const composition = await waitForComposition(
+    request,
+    baseURL!,
+    (candidate) =>
+      candidate.layers.length === 3 &&
+      candidate.layers.at(-1)?.kind === "pathfinding",
+    "wait for newly imported source and path-finding layer",
+  );
+  const imported = composition.layers[1];
+  const pathfinding = composition.layers[2];
+  expect(imported.kind).toBe("raster");
+  expect(imported.id).not.toBe(existingId);
+  expect(pathfinding.source.raster_source_layer_id).toBe(imported.id);
 });
 
 // C3: switching the PFM dropdown reloads the param schema without losing the layer.
@@ -44,7 +163,7 @@ test("C3: switch PFM algorithm reloads schema without losing the layer", async (
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL!);
   const layerId: string = add.composition.layers.at(-1).id;
 
   await gotoApp(page);
@@ -80,7 +199,7 @@ test("C11: zero-geometry params show layer error state", async ({ request, baseU
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL!);
   const layerId: string = add.composition.layers.at(-1).id;
 
   // n_points=0 should yield no geometry and trigger an error response.
@@ -109,7 +228,7 @@ async function openLayerEditor(request: any, page: any, baseURL: string, name: s
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL);
   const layer = add.composition.layers.at(-1);
   if (!layer) throw new Error("Expected the composition to contain the newly added layer");
   const layerId: string = layer.id;
@@ -183,7 +302,7 @@ test("C10: voronoi_stippling timing on current backend (GPU/CPU)", async ({ requ
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL!);
   const layerId: string = add.composition.layers.at(-1).id;
 
   const t0 = Date.now();
@@ -199,7 +318,7 @@ test("C10: voronoi_stippling timing on current backend (GPU/CPU)", async ({ requ
 });
 
 // C12 [U]: editor discoverability — from "＋ Path finding" to first rendered result in minimal clicks.
-// UX baseline: 2 user actions (add layer → apply). Record as regression guard.
+// UX baseline: 3 user actions (add layer → choose source → apply).
 test("C12: path-finding editor — first result in ≤ 3 clicks", async ({ page, request, baseURL, recordPerf }) => {
   await freshProject(request, baseURL!, "E2E C12");
   await request.post(`${baseURL}/api/image`, {
@@ -211,12 +330,15 @@ test("C12: path-finding editor — first result in ≤ 3 clicks", async ({ page,
 
   let clicks = 0;
 
-  // Click 1: add a path-finding layer (opens the editor).
+  // Click 1: ask to add a path-finding layer.
   await page.getByRole("button", { name: "＋ Path finding" }).click();
+  clicks++;
+  // Click 2: confirm the explicit raster source (opens the editor).
+  await page.getByRole("button", { name: "Use selected raster" }).click();
   clicks++;
   await expect(page.locator('[aria-label="Layer style"]')).toBeVisible({ timeout: 5_000 });
 
-  // Click 2: apply / regenerate.
+  // Click 3: apply / regenerate.
   await page.getByRole("button", { name: "Apply / Regenerate" }).click();
   clicks++;
   await expect(page.locator(".status .state")).toHaveText("Ready", { timeout: 60_000 });

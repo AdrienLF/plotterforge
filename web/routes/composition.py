@@ -422,50 +422,49 @@ def create_composition_routes(deps: CompositionRouteDeps) -> Blueprint:
 
     @routes.route('/api/composition/add-layer', methods=['POST'])
     def api_add_layer():
-        # Create a real, selectable empty path-finding layer the size of the page.
-        # The floating Path Finding window then fills it via /pathfinding/generate.
+        # A path-finding layer always owns a cloned raster. The caller must name
+        # that source explicitly (or choose a region, which names its source);
+        # never guess from the project's last-active image when several raster
+        # layers may exist.
         data = request.json or {}
         comp = composition()
-        name = (data.get('name') or '').strip() or f'Layer {len(comp.layers) + 1}'
-        layer = comp.add_layer(_blank_page_svg(comp), name, 'pathfinding', {})
         region_id = data.get('region_id') or None
         region = session.project.get_region(region_id) if region_id else None
         if region_id and region is None:
-            comp.delete_layer(layer.id)
             return jsonify(error='Unknown region'), 404
-        requested_source_id = data.get('source_layer_id')
+        requested_source_id = str(data.get('source_layer_id') or '')
         source_layer_id = (
             requested_source_id
             or (getattr(region, 'source_layer_id', None) if region else None)
-            or getattr(session.project, 'source_layer_id', None)
         )
+        if not source_layer_id:
+            return jsonify(
+                error='Path-finding layer requires a raster source'), 400
         source_layer = layer_by_id(source_layer_id) if source_layer_id else None
-        if requested_source_id and (
-            source_layer is None or not source_layer.image_path
-        ):
-            comp.delete_layer(layer.id)
+        if source_layer is None or not source_layer.image_path:
             return jsonify(error='Unknown raster source layer'), 404
         if (
             region
             and getattr(region, 'source_layer_id', '')
             and source_layer_id != region.source_layer_id
         ):
-            comp.delete_layer(layer.id)
             return jsonify(
                 error='Region belongs to a different raster layer'), 400
-        if (
-            source_layer and source_layer.image_path
-            and hasattr(session.project, 'clone_layer_image')
-        ):
-            session.project.clone_layer_image(source_layer, layer)
-            layer.x = source_layer.x
-            layer.y = source_layer.y
-            layer.width = source_layer.width
-            layer.height = source_layer.height
-            layer.scale = source_layer.scale
-            layer.rotation = source_layer.rotation
-            layer.crop = dict(source_layer.crop) if source_layer.crop else None
-            layer.source['raster_source_layer_id'] = source_layer.id
+        name = (data.get('name') or '').strip() or f'Layer {len(comp.layers) + 1}'
+        previous_selected_id = comp.selected_layer_id
+        layer = comp.add_layer(_blank_page_svg(comp), name, 'pathfinding', {})
+        if not session.project.clone_layer_image(source_layer, layer):
+            comp.delete_layer(layer.id)
+            comp.selected_layer_id = previous_selected_id
+            return jsonify(error='Raster source is unavailable'), 404
+        layer.x = source_layer.x
+        layer.y = source_layer.y
+        layer.width = source_layer.width
+        layer.height = source_layer.height
+        layer.scale = source_layer.scale
+        layer.rotation = source_layer.rotation
+        layer.crop = dict(source_layer.crop) if source_layer.crop else None
+        layer.source['raster_source_layer_id'] = source_layer.id
         if region:
             layer.region_id = region_id
         commit()

@@ -1,6 +1,6 @@
 import { readFileSync } from "fs";
 import { join } from "path";
-import { test, expect, ASSETS, freshProject, gotoApp, importImage, runPathFinding } from "./fixtures";
+import { test, expect, ASSETS, freshProject, gotoApp, importImage, runPathFinding, addPathfindingLayer } from "./fixtures";
 
 /** The Versions panel is collapsed by default — expand it so its controls exist. */
 async function openVersionsPanel(page: any) {
@@ -31,7 +31,7 @@ test("I1b: visible composition can be saved without legacy stats", async ({ page
   await freshProject(request, baseURL!, "E2E I1b");
   await gotoApp(page);
 
-  await page.locator('input[type="file"]').setInputFiles(join(ASSETS, "sample.svg"));
+  await page.locator('input[data-purpose="document-import"]').setInputFiles(join(ASSETS, "sample.svg"));
   await openVersionsPanel(page);
 
   const saveVersion = page.getByRole("button", { name: "＋ Save" });
@@ -116,7 +116,7 @@ test("I5: version save latency", async ({ request, baseURL, recordPerf }) => {
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL!);
   const layerId: string = add.composition.layers.at(-1).id;
   await request.post(`${baseURL}/api/composition/layers/${layerId}/pathfinding/generate`, {
     data: { pfm_id: "voronoi_stippling", params: { point_density: 500 } },

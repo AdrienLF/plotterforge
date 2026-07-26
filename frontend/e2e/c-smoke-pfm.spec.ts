@@ -10,7 +10,7 @@
  */
 import { readFileSync } from "fs";
 import { join } from "path";
-import { test, expect, ASSETS, freshProject } from "./fixtures";
+import { test, expect, ASSETS, freshProject, addPathfindingLayer } from "./fixtures";
 
 const SHAPE_RE = /<(path|line|polyline|circle|rect|ellipse)\b/;
 
@@ -22,7 +22,7 @@ async function setupPfmLayer(request: any, baseURL: string, pfmId: string, param
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL);
   const layerId: string = add.composition.layers.at(-1).id;
   return { layerId };
 }

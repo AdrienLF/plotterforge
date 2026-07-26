@@ -1,6 +1,7 @@
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
 import {
+  addPathfindingLayer,
   test,
   expect,
   ASSETS,
@@ -28,7 +29,7 @@ test.skip(!process.env.DOCS_CAPTURE, "docs screenshot capture is opt-in (DOCS_CA
 const shot = (name: string) => join(IMG, `${name}.png`);
 
 async function importRaster(page: Page, file: string) {
-  await page.locator('input[type="file"]').setInputFiles(file);
+  await page.locator('input[data-purpose="document-import"]').setInputFiles(file);
   await expect(page.locator(".menubar")).toContainText(/source|sample|tutorial/, { timeout: 15_000 });
 }
 
@@ -111,11 +112,10 @@ test("capture manual screenshots", async ({ page, request, baseURL }) => {
     },
   });
   expect(dither.ok(), "shape dither generate").toBeTruthy();
-  const added = await request.post(`${baseURL}/api/composition/add-layer`, { data: {} });
-  expect(added.ok(), "add empty layer").toBeTruthy();
+  const added = await addPathfindingLayer(request, baseURL!);
   // A fresh path-finding layer shows the project source raster full-page,
   // which would cover the dither result — keep it in the stack but unchecked.
-  const addedId: string = (await added.json()).composition.layers.at(-1).id;
+  const addedId: string = added.composition.layers.at(-1).id;
   await request.patch(`${baseURL}/api/composition/layers/${addedId}`, { data: { visible: false } });
   await request.patch(`${baseURL}/api/composition/layers/${ditherId}`, { data: { selected: true } });
 
@@ -180,6 +180,7 @@ test("capture manual screenshots", async ({ page, request, baseURL }) => {
   await gotoApp(page);
   await importRaster(page, join(ASSETS, "sample.png"));
   await page.locator('button[data-tour="add-pf"]').click();
+  await page.getByRole("button", { name: "Use selected raster" }).click();
   await expect(page.locator('[aria-label="Layer style"]')).toBeVisible();
   await page.locator('select[data-tour="pfm-select"]').selectOption("engraving");
   await page.waitForTimeout(400);

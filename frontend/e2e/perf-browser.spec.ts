@@ -1,6 +1,6 @@
 import { readFileSync } from "fs";
 import { join } from "path";
-import { test, expect, ASSETS, freshProject, gotoApp } from "./fixtures";
+import { test, expect, ASSETS, freshProject, gotoApp, addPathfindingLayer } from "./fixtures";
 
 
 test("performance: application boot", async ({ page, request, baseURL, recordPerf }) => {
@@ -25,7 +25,7 @@ test("performance: large SVG viewport render", async ({ page, request, baseURL, 
               buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const added = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const added = await addPathfindingLayer(request, baseURL!);
   const layerId: string = added.composition.layers.at(-1).id;
   const generated = await request.post(
     `${baseURL}/api/composition/layers/${layerId}/pathfinding/generate`,

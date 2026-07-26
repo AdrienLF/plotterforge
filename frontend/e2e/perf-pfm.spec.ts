@@ -1,7 +1,7 @@
 import { readFileSync } from "fs";
 import { dirname, join } from "path";
 import { fileURLToPath } from "url";
-import { test, expect, ASSETS, freshProject } from "./fixtures";
+import { test, expect, ASSETS, freshProject, addPathfindingLayer } from "./fixtures";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -30,7 +30,7 @@ test("C9: per-PFM timing subset records to the perf artifact", async ({ request,
 
   for (const pfm of SUBSET) {
     // Fresh empty path-finding layer to render into.
-    const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+    const add = await addPathfindingLayer(request, baseURL!);
     const layerId: string = add.composition.layers.at(-1).id;
 
     const t0 = Date.now();

@@ -1,6 +1,6 @@
 import { readFileSync } from "fs";
 import { join } from "path";
-import { test, expect, ASSETS, freshProject, gotoApp, gotoStep, waitForComposition } from "./fixtures";
+import { test, expect, ASSETS, freshProject, gotoApp, gotoStep, waitForComposition, addPathfindingLayer } from "./fixtures";
 
 /** Set up a project with one generated PF layer; returns the layer id. */
 async function setupOneLayer(request: any, baseURL: string, name: string): Promise<string> {
@@ -10,7 +10,7 @@ async function setupOneLayer(request: any, baseURL: string, name: string): Promi
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL);
   const id: string = add.composition.layers.at(-1).id;
   await request.post(`${baseURL}/api/composition/layers/${id}/pathfinding/generate`, {
     data: { pfm_id: "spiral", params: {} },
@@ -27,8 +27,8 @@ test("F1: layer ↑/↓ buttons reorder the layer list", async ({ page, request,
     },
   });
   // Add two layers: A then B (B ends up on top visually / higher index).
-  const addA = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: { name: "Layer A" } })).json();
-  await request.post(`${baseURL}/api/composition/add-layer`, { data: { name: "Layer B" } });
+  const addA = await addPathfindingLayer(request, baseURL!, { name: "Layer A" });
+  await addPathfindingLayer(request, baseURL!, { name: "Layer B" });
 
   await gotoApp(page);
 
@@ -134,7 +134,7 @@ test("deleting the last raster layer leaves an empty canvas", async ({
   expect((await request.get(`${baseURL}/api/source-image`)).status()).toBe(404);
 });
 
-test("deleting a raster then adding path finding cannot restore its image", async ({
+test("deleting the final raster makes path finding ask for a new source", async ({
   page,
   request,
   baseURL,
@@ -156,27 +156,14 @@ test("deleting a raster then adding path finding cannot restore its image", asyn
   await expect(page.locator(".layer-raster")).toHaveCount(0);
   await page.getByRole("button", { name: "＋ Path finding" }).click();
 
-  await expect(page.locator(".layer")).toHaveCount(1);
+  const dialog = page.getByRole("dialog", { name: "Add a raster source" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("document does not have one");
+  await expect(page.locator(".layer")).toHaveCount(0);
   await expect(page.locator(".layer-raster")).toHaveCount(0);
   await expect(page.locator(".raster-thumbnail")).toHaveCount(0);
   await expect(page.locator(".source-frame")).toHaveCount(0);
 
-  const composition = await waitForComposition(
-    request,
-    baseURL!,
-    (candidate) =>
-      candidate.layers.length === 1 &&
-      candidate.layers[0]?.kind === "pathfinding",
-    "wait for the blank pathfinding layer",
-  );
-  const pathfindingLayerId = composition.layers[0].id;
-  expect(
-    (
-      await request.get(
-        `${baseURL}/api/composition/layers/${pathfindingLayerId}/raster`,
-      )
-    ).status(),
-  ).toBe(404);
   expect(
     (
       await request.get(
@@ -186,18 +173,14 @@ test("deleting a raster then adding path finding cannot restore its image", asyn
   ).toBe(404);
   expect((await request.get(`${baseURL}/api/source-image`)).status()).toBe(404);
 
-  await page.getByRole("button", { name: "Apply / Regenerate" }).click();
-  await expect(page.locator(".status .log")).toContainText(
-    "This layer has no raster source",
-  );
-  const afterApply = await waitForComposition(
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  const afterCancel = await waitForComposition(
     request,
     baseURL!,
-    (candidate) => candidate.layers[0]?.id === pathfindingLayerId,
-    "read the blank pathfinding layer after Apply",
+    (candidate) => candidate.layers.length === 0,
+    "confirm cancelling source selection leaves no layer",
   );
-  expect(afterApply.layers[0].image_path).toBe("");
-  expect(afterApply.layers[0].svg).not.toMatch(/<(?:path|line|circle)\b/);
+  expect(afterCancel.layers).toEqual([]);
 });
 
 test("undoing raster deletion restores the raster layer and canvas", async ({

@@ -43,6 +43,10 @@ class FakeProject:
     def get_region(self, region_id):
         return self.regions.get(region_id)
 
+    def clone_layer_image(self, source, target):
+        target.image_path = f"layers/{target.id}.png"
+        return True
+
 
 class FakeSession:
     def __init__(self):
@@ -333,18 +337,43 @@ class MutationPersistenceTest(unittest.TestCase):
         self.assertIsNone(self.h.session.project.composition.selected_layer_id)
 
     def test_add_layer_creates_a_page_sized_pathfinding_layer(self):
+        source = self.h.add_layer("Raster", "raster")
+        source.image_path = f"layers/{source.id}.png"
+        source.width = self.h.session.project.composition.page["width"]
+        source.height = self.h.session.project.composition.page["height"]
         self.h.settle()
 
-        response = self.h.client.post("/api/composition/add-layer",
-                                      json={"name": "  "})
+        response = self.h.client.post(
+            "/api/composition/add-layer",
+            json={"name": "  ", "source_layer_id": source.id},
+        )
 
         self._assert_committed(response)
-        layer, = self.h.session.project.composition.layers
+        layer = self.h.session.project.composition.layers[-1]
         page = self.h.session.project.composition.page
         self.assertEqual(layer.kind, "pathfinding")
-        self.assertEqual(layer.name, "Layer 1", "blank names get a positional one")
+        self.assertEqual(layer.name, "Layer 2", "blank names get a positional one")
         self.assertEqual((layer.width, layer.height),
                          (page["width"], page["height"]))
+        self.assertEqual(layer.source["raster_source_layer_id"], source.id)
+        self.assertTrue(layer.image_path)
+
+    def test_add_layer_rejects_a_missing_raster_source_without_mutation(self):
+        self.h.settle()
+
+        response = self.h.client.post(
+            "/api/composition/add-layer",
+            json={},
+        )
+
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(
+            response.get_json()["error"],
+            "Path-finding layer requires a raster source",
+        )
+        self.assertEqual(self.h.session.project.composition.layers, [])
+        self.assertEqual(self.h.session.project.saves, 0)
+        self.assertFalse(self.h.session.dirty)
 
     def test_add_generator_layer_creates_a_selected_page_sized_blank(self):
         self.h.settle()

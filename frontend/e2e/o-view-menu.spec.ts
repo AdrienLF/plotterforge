@@ -1,6 +1,6 @@
 import { readFileSync } from "fs";
 import { join } from "path";
-import { test, expect, ASSETS, freshProject, gotoApp } from "./fixtures";
+import { test, expect, ASSETS, freshProject, gotoApp, addPathfindingLayer } from "./fixtures";
 
 /** Project with one visible generated layer so guides and artwork both render. */
 async function setupOneLayer(request: any, baseURL: string, name: string) {
@@ -10,7 +10,7 @@ async function setupOneLayer(request: any, baseURL: string, name: string) {
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL);
   const id: string = add.composition.layers.at(-1).id;
   await request.post(`${baseURL}/api/composition/layers/${id}/pathfinding/generate`, {
     data: { pfm_id: "spiral", params: {} },

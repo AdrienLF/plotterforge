@@ -203,6 +203,7 @@
 
 <input
   bind:this={fileInput}
+  data-purpose="document-import"
   type="file"
   accept="image/*,.svg"
   onchange={onFile}

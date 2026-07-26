@@ -21,7 +21,7 @@ test("B3: SVG upload becomes a composition layer, not a raster source", async ({
   await freshProject(request, baseURL!, "E2E B3");
   await gotoApp(page);
 
-  await page.locator('input[type="file"]').setInputFiles(join(ASSETS, "sample.svg"));
+  await page.locator('input[data-purpose="document-import"]').setInputFiles(join(ASSETS, "sample.svg"));
   await expect(page.locator(".menubar")).toContainText("sample.svg", { timeout: 10_000 });
 
   // A composition layer exists → Export SVG is enabled.
@@ -34,12 +34,12 @@ test("B4: re-import replaces the raster source", async ({ page, request, baseURL
   await freshProject(request, baseURL!, "E2E B4");
   await gotoApp(page);
 
-  await page.locator('input[type="file"]').setInputFiles(join(ASSETS, "sample.png"));
+  await page.locator('input[data-purpose="document-import"]').setInputFiles(join(ASSETS, "sample.png"));
   await expect(page.locator(".menubar")).toContainText("sample.png", { timeout: 10_000 });
 
   // Re-import (same fixture; what matters is the imageUrl and source label are refreshed).
   // ponytail: only one raster fixture available; the important invariant is re-import works at all.
-  await page.locator('input[type="file"]').setInputFiles(join(ASSETS, "sample.png"));
+  await page.locator('input[data-purpose="document-import"]').setInputFiles(join(ASSETS, "sample.png"));
   await expect(page.locator(".menubar")).toContainText("sample.png");
 });
 

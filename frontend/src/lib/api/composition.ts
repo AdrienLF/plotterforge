@@ -119,13 +119,15 @@ export async function addGeneratorLayer() {
   return j;
 }
 
-// Create a concrete, selectable empty path-finding layer (Photoshop-style
-// "new layer" you then apply an algorithm to via the Path Finding window).
-export async function addPathfindingLayer(region_id?: string | null) {
-  const sourceLayer = studio.selectedLayer;
+// Create a concrete, selectable path-finding layer from the raster source the
+// user chose. The server clones the bytes so the new layer owns its raster.
+export async function addPathfindingLayer(
+  source_layer_id: string,
+  region_id?: string | null,
+) {
   const j = await jpost<CompositionPayload>("/api/composition/add-layer", {
     region_id: region_id ?? undefined,
-    source_layer_id: sourceLayer?.image_path ? sourceLayer.id : undefined,
+    source_layer_id,
   });
   applyComposition(j);
   await refreshEstimate(true);

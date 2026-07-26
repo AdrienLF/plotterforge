@@ -1,6 +1,6 @@
 import { readFileSync } from "fs";
 import { join } from "path";
-import { test, expect, ASSETS, freshProject, gotoApp, importImage, waitForReady } from "./fixtures";
+import { test, expect, ASSETS, freshProject, gotoApp, importImage, waitForReady, addPathfindingLayer } from "./fixtures";
 
 // L1: SSE progress bar appears during a PF run and disappears on completion.
 test("L1: progress bar visible during path-finding, gone when idle", async ({ page, request, baseURL }) => {
@@ -65,7 +65,7 @@ test("L3: concurrent process request returns 409 and leaves state intact", async
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL!);
   const layerId: string = add.composition.layers.at(-1).id;
 
   // Fire two generate requests simultaneously. The backend serialises on _process_thread

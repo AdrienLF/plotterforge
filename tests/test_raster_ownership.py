@@ -89,31 +89,15 @@ class RasterOwnershipApiTest(unittest.TestCase):
         self.assertEqual(self.client.get("/api/source-image").status_code, 404)
 
         added = self.client.post("/api/composition/add-layer", json={})
-        self.assertEqual(added.status_code, 200)
-        path_layer = added.get_json()["composition"]["layers"][-1]
-        self.assertEqual(path_layer["kind"], "pathfinding")
-        self.assertEqual(path_layer["image_path"], "")
-
-        generated = self.client.post(
-            f"/api/composition/layers/{path_layer['id']}/pathfinding/generate",
-            json={"pfm_id": "spiral", "params": {}},
-        )
-        self.assertEqual(generated.status_code, 400)
+        self.assertEqual(added.status_code, 400)
         self.assertEqual(
-            generated.get_json()["error"], "Layer has no raster source")
-        self.assertEqual(
-            self.client.get(
-                f"/api/composition/layers/{path_layer['id']}/raster"
-            ).status_code,
-            404,
+            added.get_json()["error"],
+            "Path-finding layer requires a raster source",
         )
+        self.assertEqual(project.composition.layers, [])
 
         reloaded = project_mod.Project.load(project.id)
-        blank = next(
-            layer for layer in reloaded.composition.layers
-            if layer.id == path_layer["id"]
-        )
-        self.assertEqual(blank.image_path, "")
+        self.assertEqual(reloaded.composition.layers, [])
         self.assertIsNone(reloaded.image_path)
 
     def test_import_writes_one_layer_owned_raster_and_no_global_copy(self):
@@ -167,6 +151,63 @@ class RasterOwnershipApiTest(unittest.TestCase):
                 f"/api/composition/layers/{path_layer.id}/raster"
             ).status_code,
             200,
+        )
+
+    def test_explicit_source_wins_when_multiple_rasters_exist(self):
+        first_upload = self._upload()
+        first = self._layer(first_upload["layer_id"])
+        second_upload = self._upload()
+        second = self._layer(second_upload["layer_id"])
+        self.assertEqual(
+            server.SESSION.project.source_layer_id,
+            second.id,
+            "the second import is active, so this catches hidden fallback use",
+        )
+
+        added = self.client.post(
+            "/api/composition/add-layer",
+            json={"source_layer_id": first.id},
+        )
+
+        self.assertEqual(added.status_code, 200)
+        path_layer = self._layer(
+            added.get_json()["composition"]["selected_layer_id"])
+        self.assertEqual(
+            path_layer.source["raster_source_layer_id"],
+            first.id,
+        )
+        self.assertNotEqual(
+            path_layer.source["raster_source_layer_id"],
+            second.id,
+        )
+
+    def test_unavailable_source_file_cannot_create_a_blank_pathfinding_layer(self):
+        upload = self._upload()
+        project = server.SESSION.project
+        source = self._layer(upload["layer_id"])
+        (project.dir / source.image_path).unlink()
+        before_ids = [
+            layer.id for layer in project.composition.layers
+        ]
+        previous_selected_id = project.composition.selected_layer_id
+
+        added = self.client.post(
+            "/api/composition/add-layer",
+            json={"source_layer_id": source.id},
+        )
+
+        self.assertEqual(added.status_code, 404)
+        self.assertEqual(
+            added.get_json()["error"],
+            "Raster source is unavailable",
+        )
+        self.assertEqual(
+            [layer.id for layer in project.composition.layers],
+            before_ids,
+        )
+        self.assertEqual(
+            project.composition.selected_layer_id,
+            previous_selected_id,
         )
 
     def test_duplicate_owns_a_distinct_file_and_survives_original_delete(self):

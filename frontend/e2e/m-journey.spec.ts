@@ -1,6 +1,7 @@
 import { readFileSync } from "fs";
 import { join } from "path";
 import {
+  addPathfindingLayer,
   test,
   expect,
   ASSETS,
@@ -28,13 +29,13 @@ test("M1: multi-layer artwork — import, 2 PF layers, pens, export SVG", async 
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const addA = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: { name: "Spiral" } })).json();
+  const addA = await addPathfindingLayer(request, baseURL!, { name: "Spiral" });
   const idA: string = addA.composition.layers.at(-1).id;
   await request.post(`${baseURL}/api/composition/layers/${idA}/pathfinding/generate`, {
     data: { pfm_id: "spiral", params: {} },
   });
 
-  const addB = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: { name: "Stipple" } })).json();
+  const addB = await addPathfindingLayer(request, baseURL!, { name: "Stipple" });
   const idB: string = addB.composition.layers.at(-1).id;
   await request.post(`${baseURL}/api/composition/layers/${idB}/pathfinding/generate`, {
     data: { pfm_id: "voronoi_stippling", params: { n_points: 20 } },

@@ -1,6 +1,6 @@
 import { readFileSync } from "fs";
 import { join } from "path";
-import { test, expect, ASSETS, freshProject, gotoApp, gotoStep } from "./fixtures";
+import { test, expect, ASSETS, freshProject, gotoApp, gotoStep, addPathfindingLayer } from "./fixtures";
 
 /** Project with voronoi_stippling layer — multiple paths for reordering tests. */
 async function setupPlotProject(request: any, baseURL: string, name: string) {
@@ -10,7 +10,7 @@ async function setupPlotProject(request: any, baseURL: string, name: string) {
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL);
   const layerId: string = add.composition.layers.at(-1).id;
   await request.post(`${baseURL}/api/composition/layers/${layerId}/pathfinding/generate`, {
     data: { pfm_id: "voronoi_stippling", params: { n_points: 50 } },
@@ -93,7 +93,7 @@ test("K9: nearest-neighbour reorder estimate latency", async ({ request, baseURL
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL!);
   const layerId: string = add.composition.layers.at(-1).id;
   await request.post(`${baseURL}/api/composition/layers/${layerId}/pathfinding/generate`, {
     data: { pfm_id: "voronoi_stippling", params: { point_density: 800 } },
@@ -126,7 +126,7 @@ test("K6: stop plot creates resumable job; Discard clears it", async ({ request,
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL!);
   const layerId: string = add.composition.layers.at(-1).id;
   await request.post(`${baseURL}/api/composition/layers/${layerId}/pathfinding/generate`, {
     data: { pfm_id: "voronoi_stippling", params: { point_density: 1200 } },

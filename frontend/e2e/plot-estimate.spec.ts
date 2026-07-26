@@ -1,6 +1,6 @@
 import { readFileSync } from "fs";
 import { join } from "path";
-import { test, expect, ASSETS, gotoApp, gotoStep, freshProject } from "./fixtures";
+import { test, expect, ASSETS, gotoApp, gotoStep, freshProject, addPathfindingLayer } from "./fixtures";
 
 // Stories K1 (estimate, no hardware) + K5 (start plot against the fake Grbl serial).
 //
@@ -16,7 +16,7 @@ test("K1+K5: estimate, then plot against the fake serial", async ({ page, reques
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(api("/api/composition/add-layer"), { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL!);
   const layerId: string = add.composition.layers.at(-1).id;
   const gen = await request.post(api(`/api/composition/layers/${layerId}/pathfinding/generate`), {
     data: { pfm_id: "spiral", params: {} },
@@ -72,9 +72,7 @@ test("plot preview loads playback geometry and viewport canvases", async ({
       },
     },
   });
-  const added = await (
-    await request.post(api("/api/composition/add-layer"), { data: {} })
-  ).json();
+  const added = await addPathfindingLayer(request, baseURL!);
   const layerId: string = added.composition.layers.at(-1).id;
   const generated = await request.post(
     api(`/api/composition/layers/${layerId}/pathfinding/generate`),

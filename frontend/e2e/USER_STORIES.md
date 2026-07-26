@@ -37,7 +37,7 @@ Testing decisions:
 
 ## Epic C — Step 1: Path Finding (the core matrix)
 
-- **C1 [R]** Add path-finding layer: "＋ Path finding" creates an empty layer, jumps to the editor, layer shows "stale".
+- **C1 [R]** Add path-finding layer: "＋ Path finding" asks to import a raster when none exists, or lets the user choose/import a raster before it creates the layer and opens the editor.
 - **C2 [R]** Run default PFM: with an image, Apply/Regenerate → status generating → clean, SVG appears, StatusBar shows shape count + length.
 - **C3 [R]** Switch algorithm in the PFM dropdown reloads the param schema without losing the layer.
 - **C4 [R]** Parameter round-trip: change an int/float/enum/bool param, regenerate, reload project → params persisted on the layer.

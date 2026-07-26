@@ -1,4 +1,4 @@
-import { test, expect, freshProject, gotoApp, ASSETS } from "./fixtures";
+import { test, expect, freshProject, gotoApp, ASSETS, addPathfindingLayer } from "./fixtures";
 import { readFileSync } from "fs";
 import { join } from "path";
 
@@ -80,7 +80,7 @@ test("G5: switching page preset preserves existing layers", async ({ page, reque
       file: { name: "sample.png", mimeType: "image/png", buffer: readFileSync(join(ASSETS, "sample.png")) },
     },
   });
-  const add = await (await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })).json();
+  const add = await addPathfindingLayer(request, baseURL!);
   const layerId: string = add.composition.layers.at(-1).id;
   await request.post(`${baseURL}/api/composition/layers/${layerId}/pathfinding/generate`, {
     data: { pfm_id: "spiral", params: {} },
@@ -156,9 +156,7 @@ test("G7: drawing area preset drives composition page and export size", async ({
       },
     },
   });
-  const add = await (
-    await request.post(`${baseURL}/api/composition/add-layer`, { data: {} })
-  ).json();
+  const add = await addPathfindingLayer(request, baseURL!);
   const layerId: string = add.composition.layers.at(-1).id;
   await request.post(
     `${baseURL}/api/composition/layers/${layerId}/pathfinding/generate`,

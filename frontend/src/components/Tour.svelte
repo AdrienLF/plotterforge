@@ -29,7 +29,7 @@
     {
       target: '[data-tour="add-pf"]',
       title: "Add a path-finding layer",
-      body: "Click “＋ Path finding”. This creates a layer that converts your image into pen strokes and opens its settings.",
+      body: "Click “＋ Path finding”, then choose which raster layer to use. PlotterForge clones that raster into a new layer and opens its settings.",
       done: () => studio.layerStyleOpen,
       doneLabel: "waiting for the panel…",
     },

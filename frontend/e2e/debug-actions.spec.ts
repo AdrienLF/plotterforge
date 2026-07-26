@@ -38,7 +38,7 @@ test("debug mode records an LLM-readable redacted user journey", async ({
   await freshProject(request, baseURL!, "E2E debug action trace");
   await gotoApp(page);
   await page
-    .locator('input[type="file"]')
+    .locator('input[data-purpose="document-import"]')
     .setInputFiles(join(ASSETS, "sample.png"));
   await expect(page.locator(".menubar")).toContainText("sample.png");
   await page.locator(".layer").locator('button[title="Delete"]').click();
