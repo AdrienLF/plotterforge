@@ -1,4 +1,4 @@
-import os, json, threading, queue, time, tempfile, re, io, zipfile, math, base64, uuid, pickle, hashlib, logging, shutil
+import os, json, threading, queue, time, tempfile, re, io, math, uuid, pickle, hashlib, logging, shutil
 import contextlib, itertools
 from pathlib import Path
 
@@ -17,15 +17,17 @@ from web.routes.composition import (
 from web.routes.machine import MachineRouteDeps, create_machine_routes
 from web.routes.plotting import PlotRouteDeps, create_plot_routes
 from web.routes.projects import ProjectRouteDeps, create_project_routes
+from web.routes.segmentation import (
+    SegmentationRouteDeps, create_segmentation_routes,
+)
 from web.services import pathfinding
 from web.session import SESSION
 
-from integrations.sam2 import LocalSam2Adapter
 from plotter import grbl as _grbl, paths as _paths
 from plotter.jobs import PlotJobStore
 from plotter.worker import PlotWorker, PlotWorkerDeps
 
-from engine import accel, fields, svg_io
+from engine import accel, svg_io
 from engine.canvas import DrawingArea, AREA_PRESETS
 from engine.pens import DrawingSet, PEN_LIBRARIES, library_pens
 from engine.params import schema_json, validate
@@ -50,7 +52,6 @@ from engine.composition import (
 )
 from engine.geometry import clip_polyline_polygon
 from engine.layer_clip import iter_drawables_with_clips, prune_clip_levels
-from engine.regions import mask_bbox
 from engine import project as project_mod
 from engine.project import VersionSnapshotError, get_or_create
 from engine.versioning import render_polyline_thumbnail
@@ -390,46 +391,6 @@ def _set_workflow_layer(svg, name, kind, source):
 def _composition_payload(project=None):
     project = project if project is not None else SESSION.project
     return project.composition.to_dict(include_svg=True)
-
-def _regions_payload():
-    return {
-        'regions': [r.to_dict() for r in getattr(SESSION.project, 'regions', [])],
-        'selected_region_id': getattr(SESSION.project, 'selected_region_id', None),
-    }
-
-# LocalSam2Adapter lives in integrations/sam2.py — it manages model checkpoints,
-# downloads and neural-net loading, which is infrastructure rather than routing.
-
-def _get_segmentation_adapter():
-    if SESSION.segmentation_adapter is None:
-        # The default model comes from server settings; the adapter itself
-        # never reads server config.
-        SESSION.segmentation_adapter = LocalSam2Adapter(model=cfg.get('sam_model'))
-    return SESSION.segmentation_adapter
-
-def _clean_points(value):
-    points = []
-    for item in value or []:
-        try:
-            x = float(item['x'])
-            y = float(item['y'])
-        except (KeyError, TypeError, ValueError):
-            continue
-        points.append({'x': x, 'y': y})
-    return points
-
-def _png_data_url(image):
-    buf = io.BytesIO()
-    image.save(buf, format='PNG')
-    return 'data:image/png;base64,' + base64.b64encode(buf.getvalue()).decode('ascii')
-
-def _image_from_data_url(value):
-    if not isinstance(value, str):
-        raise ValueError('mask_png is required')
-    raw = value.split(',', 1)[1] if ',' in value else value
-    from PIL import Image
-
-    return Image.open(io.BytesIO(base64.b64decode(raw))).convert('L')
 
 def emit(t, **kw):
     evt = {'t': t, **kw}
@@ -942,270 +903,15 @@ composition_routes = create_composition_routes(
     )
 )
 
-def _normalize_image_orientation(data: bytes):
-    """Bake a photo's EXIF orientation into the pixels.
-
-    PIL reports the sensor's raw dimensions while browsers auto-rotate per the
-    EXIF tag, so an untransposed portrait phone photo would get a landscape
-    layer box and render squeezed. Returns (bytes, width, height) with the
-    orientation applied and the tag gone, so every consumer (layer box, PFM,
-    browser) sees identical pixels and aspect."""
-    from PIL import Image, ImageOps
-    im = Image.open(io.BytesIO(data))
-    orientation = 1
-    try:
-        orientation = int(im.getexif().get(0x0112, 1) or 1)
-    except Exception:
-        pass
-    if orientation == 1:
-        return data, im.size[0], im.size[1]
-    fmt = im.format or 'PNG'
-    im = ImageOps.exif_transpose(im)
-    buf = io.BytesIO()
-    if fmt.upper() == 'JPEG':
-        im.save(buf, 'JPEG', quality=95, exif=im.getexif())
-    else:
-        im.save(buf, fmt)
-    return buf.getvalue(), im.size[0], im.size[1]
-
-
-@routes.route('/api/image', methods=['POST'])
-def api_image():
-    f = request.files.get('file')
-    if not f:
-        return jsonify(error='No file'), 400
-    data = f.read()
-    try:
-        data, w, h = _normalize_image_orientation(data)
-    except Exception as exc:
-        return jsonify(error=f'Not a readable image: {exc}'), 400
-    # The source image still backs regions (SAM), field masks and the legacy
-    # /api/process path; the raster layer is what the user sees and transforms.
-    SESSION.project.set_image(data, f.filename)
-    # Fit (never crop) the image into the drawing area and centre it there;
-    # the user is free to move / resize / rotate it afterwards.
-    ix, iy, iw, ih = SESSION.project.area.inner_rect_mm()
-    fit = min(iw / w, ih / h)
-    w_mm, h_mm = w * fit, h * fit
-    name = Path(f.filename).stem or 'Image'
-    layer = _composition().add_raster_layer(
-        name, w_mm, h_mm,
-        source={'filename': f.filename, 'natural_width': w, 'natural_height': h},
+segmentation_routes = create_segmentation_routes(
+    SegmentationRouteDeps(
+        session=SESSION,
+        settings=cfg,
+        save_settings=save_cfg,
+        composition_payload=_composition_payload,
+        mark_composition_dirty=_sync_current_svg_from_composition,
     )
-    layer.x = ix + (iw - w_mm) / 2
-    layer.y = iy + (ih - h_mm) / 2
-    SESSION.project.set_layer_image(layer, data, f.filename)
-    SESSION.project.save_composition_layers()
-    _sync_current_svg_from_composition()
-    image_url = f'/api/source-image?v={int(time.time() * 1000)}'
-    return jsonify(ok=True, width=w, height=h, name=f.filename,
-                   image_url=image_url, layer_id=layer.id,
-                   composition=_composition_payload())
-
-@routes.route('/api/source-image')
-def api_source_image():
-    ip = SESSION.project.image_path
-    if not ip or not ip.exists():
-        return jsonify(error='No image loaded'), 404
-    return send_file(ip)
-
-@routes.route('/api/segmentation/status')
-def api_segmentation_status():
-    return jsonify(_get_segmentation_adapter().status())
-
-@routes.route('/api/segmentation/model', methods=['POST'])
-def api_segmentation_model():
-    adapter = _get_segmentation_adapter()
-    try:
-        adapter.set_model((request.json or {}).get('model'))
-    except ValueError as exc:
-        return jsonify(error=str(exc)), 400
-    cfg['sam_model'] = adapter.model
-    save_cfg(cfg)
-    return jsonify(adapter.status())
-
-@routes.route('/api/segmentation/predict', methods=['POST'])
-def api_segmentation_predict():
-    data = request.json or {}
-    image = SESSION.project.open_image()
-    if image is None:
-        return jsonify(error='No image loaded'), 400
-    positive = _clean_points(data.get('positive_points'))
-    negative = _clean_points(data.get('negative_points'))
-    if not positive:
-        return jsonify(error='At least one positive point is required'), 400
-    adapter = _get_segmentation_adapter()
-    w = WideEvent('worker.segmentation', g.request_id)
-    w.set(model=getattr(adapter, 'model', '-'), n_pos=len(positive), n_neg=len(negative))
-    try:
-        mask = adapter.predict(image, positive, negative)
-    except Exception as exc:
-        w.emit('error', level=logging.ERROR, error=str(exc))
-        return jsonify(error=str(exc), status=adapter.status()), 503
-    bbox = mask_bbox(mask)
-    w.emit('success', bbox=str(bbox))
-    return jsonify(
-        ok=True,
-        mask_png=_png_data_url(mask),
-        bbox_px=bbox,
-        positive_points=positive,
-        negative_points=negative,
-    )
-
-@routes.route('/api/regions')
-def api_regions():
-    return jsonify(_regions_payload())
-
-@routes.route('/api/regions', methods=['POST'])
-def api_regions_create():
-    data = request.json or {}
-    try:
-        mask = _image_from_data_url(data.get('mask_png'))
-    except Exception as exc:
-        return jsonify(error=f'Invalid mask: {exc}'), 400
-    if data.get('invert'):
-        from PIL import ImageOps
-
-        mask = ImageOps.invert(mask)
-    region = SESSION.project.add_region(
-        name=str(data.get('name') or 'Region'),
-        mask=mask,
-        positive_points=_clean_points(data.get('positive_points')),
-        negative_points=_clean_points(data.get('negative_points')),
-        bbox_px=data.get('bbox_px') or mask_bbox(mask),
-    )
-    return jsonify(ok=True, region=region.to_dict(), **_regions_payload())
-
-@routes.route('/api/regions/<region_id>', methods=['PATCH'])
-def api_regions_update(region_id):
-    data = request.json or {}
-    changes = {}
-    if 'name' in data:
-        changes['name'] = data.get('name')
-    if 'mask_png' in data:
-        try:
-            changes['mask'] = _image_from_data_url(data.get('mask_png'))
-        except Exception as exc:
-            return jsonify(error=f'Invalid mask: {exc}'), 400
-    if 'positive_points' in data:
-        changes['positive_points'] = _clean_points(data.get('positive_points'))
-    if 'negative_points' in data:
-        changes['negative_points'] = _clean_points(data.get('negative_points'))
-    if 'bbox_px' in data:
-        changes['bbox_px'] = data.get('bbox_px')
-    region = SESSION.project.update_region(region_id, **changes)
-    if region is None:
-        return jsonify(error='Unknown region'), 404
-    return jsonify(ok=True, region=region.to_dict(), **_regions_payload())
-
-@routes.route('/api/regions/<region_id>', methods=['DELETE'])
-def api_regions_delete(region_id):
-    if not SESSION.project.delete_region(region_id):
-        return jsonify(error='Unknown region'), 404
-    return jsonify(ok=True, **_regions_payload())
-
-@routes.route('/api/regions/<region_id>/mask')
-def api_regions_mask(region_id):
-    region = SESSION.project.get_region(region_id)
-    if region is None:
-        return jsonify(error='Unknown region'), 404
-    path = SESSION.project.dir / region.mask_path
-    if not path.exists():
-        return jsonify(error='Region mask missing'), 404
-    return send_file(path, mimetype='image/png')
-
-# ── painted field masks (grayscale rasters driving spatial parameter fields) ─
-
-@routes.route('/api/fields')
-def api_field_masks():
-    return jsonify(field_masks=[{'id': m['id'], 'name': m['name']}
-                                for m in SESSION.project.field_masks])
-
-@routes.route('/api/fields', methods=['POST'])
-def api_field_masks_create():
-    data = request.json or {}
-    try:
-        image = _image_from_data_url(data.get('image'))
-    except Exception as exc:
-        return jsonify(error=f'Invalid image: {exc}'), 400
-    mask = SESSION.project.add_field_mask(str(data.get('name') or 'Field mask'), image)
-    return jsonify(ok=True, field_mask={'id': mask['id'], 'name': mask['name']})
-
-@routes.route('/api/fields/<fid>.png')
-def api_field_mask_png(fid):
-    mask = SESSION.project.get_field_mask(fid)
-    if mask is None:
-        return jsonify(error='Unknown field mask'), 404
-    path = SESSION.project.dir / mask['path']
-    if not path.exists():
-        return jsonify(error='Field mask file missing'), 404
-    return send_file(path, mimetype='image/png')
-
-@routes.route('/api/fields/<fid>', methods=['PATCH'])
-def api_field_mask_rename(fid):
-    mask = SESSION.project.get_field_mask(fid)
-    if mask is None:
-        return jsonify(error='Unknown field mask'), 404
-    name = str((request.json or {}).get('name') or '').strip()
-    if name:
-        mask['name'] = name
-        SESSION.project.save()
-    return jsonify(ok=True, field_mask={'id': mask['id'], 'name': mask['name']})
-
-@routes.route('/api/fields/<fid>', methods=['DELETE'])
-def api_field_mask_delete(fid):
-    if not SESSION.project.delete_field_mask(fid):
-        return jsonify(error='Unknown field mask'), 404
-    return jsonify(ok=True)
-
-# Resolved-field preview for the binding editor: grayscale PNG of the param's
-# field over the layer's working raster. Cached per (layer, param, binding).
-
-@routes.route('/api/composition/layers/<layer_id>/field-preview')
-def api_layer_field_preview(layer_id):
-    layer = next((l for l in _composition().layers if l.id == layer_id), None)
-    if layer is None:
-        return jsonify(error='Unknown layer'), 404
-    param_name = request.args.get('param') or ''
-    style = layer.pathfinding_style or {}
-    binding_raw = ((style.get('params') or {}).get('field_bindings') or {}).get(param_name)
-    pfm_id = style.get('pfm_id') or SESSION.project.pfm_id
-    if pfm_id not in REGISTRY or not binding_raw:
-        return jsonify(error='No binding for this parameter'), 404
-    pfm = get_pfm(pfm_id)
-    param = next((p for p in pfm.params if p.name == param_name), None)
-    binding = fields.normalize_binding(binding_raw, param) if param else None
-    if binding is None:
-        return jsonify(error='No binding for this parameter'), 404
-    key = (layer_id, param_name, json.dumps(binding, sort_keys=True),
-           SESSION.project.image_name)
-    png = SESSION.field_preview_cache.get(key)
-    if png is None:
-        import numpy as np
-        region_id = layer.region_id or (layer.source or {}).get('region_id')
-        img = (SESSION.project.open_region_image(region_id) if SESSION.project.get_region(region_id)
-               else SESSION.project.open_image())
-        if img is None:
-            return jsonify(error='No image available'), 404
-        work = SESSION.project.area.prepare_image(img)
-        seed = int((style.get('params') or {}).get('seed', 0) or 0)
-        ctx = fields.FieldContext(work, seed, SESSION.project.open_field_mask)
-        if binding['kind'] == 'orientation':
-            raster = fields.resolve_orientation(binding, ctx)
-            norm = (raster % np.pi) / np.pi
-        else:
-            raster = fields.resolve_scalar(binding, ctx)
-            lo, hi = binding['out_min'], binding['out_max']
-            norm = (raster - lo) / (hi - lo) if hi > lo else raster * 0
-        from PIL import Image as _Image
-        preview = _Image.fromarray(
-            (np.clip(norm, 0, 1) * 255).astype(np.uint8), 'L')
-        buf = io.BytesIO()
-        preview.save(buf, format='PNG')
-        png = buf.getvalue()
-        SESSION.field_preview_cache.clear()      # tiny cache: only the latest preview
-        SESSION.field_preview_cache[key] = png
-    return current_app.response_class(png, mimetype='image/png')
+)
 
 
 def _import_session_dir(root, session_id):
@@ -1696,8 +1402,8 @@ def api_export_cancel():
 
 # Backwards-compatible import surface for tests and ``python -m web.server``.
 # New WSGI integrations should import ``web.app:create_app`` directly.
-blueprints = (routes, project_routes, composition_routes, machine_routes,
-              plot_routes)
+blueprints = (routes, project_routes, composition_routes, segmentation_routes,
+              machine_routes, plot_routes)
 app_components = AppComponents(
     blueprints=blueprints,
     before_request=_wide_event_start,

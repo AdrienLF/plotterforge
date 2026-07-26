@@ -7,6 +7,7 @@ from unittest import mock
 from PIL import Image
 
 from engine import project as project_mod
+from integrations.sam2 import LocalSam2Adapter
 import web.server as server
 
 
@@ -374,8 +375,16 @@ class WorkflowLayerSeparationTest(unittest.TestCase):
 
 
 class LocalSam2SetupTest(unittest.TestCase):
+    """The adapter is imported from integrations.sam2, not through web.server.
+
+    It used to be reachable as ``LocalSam2Adapter`` because it was
+    defined there. Checkpoint downloads and model loading are infrastructure,
+    so testing them through the Flask module was only ever an accident of
+    where the class happened to live.
+    """
+
     def test_missing_sam2_reports_platform_setup_command_without_installing(self):
-        adapter = server.LocalSam2Adapter(checkpoint="missing.pt")
+        adapter = LocalSam2Adapter(checkpoint="missing.pt")
 
         with mock.patch.object(adapter, "_has_module", return_value=False):
             status = adapter.status()
@@ -386,7 +395,7 @@ class LocalSam2SetupTest(unittest.TestCase):
         self.assertNotIn("pip install", status["error"])
 
     def test_status_does_not_start_background_setup(self):
-        adapter = server.LocalSam2Adapter(checkpoint="missing.pt")
+        adapter = LocalSam2Adapter(checkpoint="missing.pt")
 
         with mock.patch.object(adapter, "prepare_async") as prepare:
             adapter.status()
@@ -404,7 +413,7 @@ class LocalSam2SetupTest(unittest.TestCase):
         torch.cuda.is_available.return_value = False
         torch.backends.mps.is_available.return_value = False
 
-        self.assertEqual(server.LocalSam2Adapter._device_for(torch), "cpu")
+        self.assertEqual(LocalSam2Adapter._device_for(torch), "cpu")
 
 
 if __name__ == "__main__":

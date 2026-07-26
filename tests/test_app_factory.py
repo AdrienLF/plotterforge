@@ -30,17 +30,20 @@ def test_factory_registers_the_complete_compatibility_route_surface():
     }
 
 
+def _owners(app):
+    return {
+        rule.rule: rule.endpoint.split(".", 1)[0]
+        for rule in app.url_map.iter_rules()
+    }
+
+
 def test_composition_surface_is_served_by_its_own_blueprint():
     """Extraction must move endpoints, not fork them.
 
     A route left behind in the ``routes`` catch-all still answers, so a lost URL
     is invisible until the browser hits it — check ownership, not just presence.
     """
-    created = create_app({"TESTING": True})
-    owners = {
-        rule.rule: rule.endpoint.split(".", 1)[0]
-        for rule in created.url_map.iter_rules()
-    }
+    owners = _owners(create_app({"TESTING": True}))
 
     for path in (
         "/api/upload",
@@ -60,6 +63,28 @@ def test_composition_surface_is_served_by_its_own_blueprint():
         "/api/composition/layers/<layer_id>/pathfinding/generate",
     ):
         assert owners.get(path) == "composition", path
+
+
+def test_segmentation_surface_is_served_by_its_own_blueprint():
+    owners = _owners(create_app({"TESTING": True}))
+
+    for path in (
+        "/api/image",
+        "/api/source-image",
+        "/api/segmentation/status",
+        "/api/segmentation/model",
+        "/api/segmentation/predict",
+        "/api/regions",
+        "/api/regions/<region_id>",
+        "/api/regions/<region_id>/mask",
+        "/api/fields",
+        "/api/fields/<fid>",
+        "/api/fields/<fid>.png",
+        # Lives under the composition prefix because the SPA asks for it while
+        # editing a layer, but the work is raster: it belongs to segmentation.
+        "/api/composition/layers/<layer_id>/field-preview",
+    ):
+        assert owners.get(path) == "segmentation", path
 
 
 def test_blueprint_request_hooks_run_on_factory_app():
