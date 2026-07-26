@@ -112,11 +112,13 @@ export interface CompositionPayload {
 export interface ProjectSummary {
   id: string;
   name: string;
+  mtime: number;
 }
 
 export interface CurrentProject {
   id: string;
   name: string;
+  mtime: number;
   image_name: string;
   image_url: string | null;
   image_width: number;

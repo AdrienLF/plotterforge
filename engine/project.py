@@ -114,6 +114,14 @@ class Project:
         return self.dir / "regions"
 
     @property
+    def thumb_dir(self) -> Path:
+        # Cached page previews for the project browser. Derived, disposable and
+        # unreferenced by the manifest: deleting it costs a re-render, nothing
+        # more. Created on first write rather than in ensure_dirs, so projects
+        # nobody has browsed stay free of it.
+        return self.dir / "thumb"
+
+    @property
     def image_path(self) -> Path | None:
         layer = self.source_layer()
         return self.dir / layer.image_path if layer and layer.image_path else None

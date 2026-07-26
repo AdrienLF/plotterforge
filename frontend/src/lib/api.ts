@@ -25,6 +25,7 @@ export const api = {
   switchProject: projects.switchProject,
   newProject: projects.newProject,
   openProject: projects.openProject,
+  refreshProjects: projects.refreshProjects,
   renameProject: projects.renameProject,
   deleteProject: projects.deleteProject,
 

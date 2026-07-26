@@ -78,4 +78,5 @@ A running list of what this software does. One line each. Updated on every commi
 
 ## Projects
 - **Project management** — Create, open, rename, delete projects; stored under `~/.plotterforge/`.
+- **Project browser** — Project → Browse projects… opens a full-screen grid of every project, each card showing a rendered thumbnail of its page, its name and when it was last modified. Cards rename inline, delete with a confirmation, and open on click; the grid searches by name and sorts by Recent or Name. Thumbnails render on demand from the composition and are cached under the project directory, keyed by the artwork so a rename never costs a re-render.
 - **Settings** — Persisted app settings (`/api/settings`).

@@ -120,6 +120,7 @@ class CompositionPayload(TypedDict):
 class ProjectSummary(TypedDict):
     id: str
     name: str
+    mtime: float  # manifest mtime, epoch seconds — the browser's "Modified"
 
 
 class CurrentProject(ProjectSummary):

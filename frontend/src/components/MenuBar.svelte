@@ -24,23 +24,12 @@
     void api.exportSvg(split);
   }
 
-  async function newProject() {
-    const name = window.prompt("New project name", "Untitled");
-    if (name === null) return;
-    await api.newProject(name.trim() || "Untitled");
-  }
-  async function renameCurrent() {
-    const cur = studio.currentProject;
-    if (!cur) return;
-    const name = window.prompt("Rename project", cur.name);
-    if (name === null) return;
-    await api.renameProject(cur.id, name.trim() || cur.name);
-  }
-  async function deleteCurrent() {
-    const cur = studio.currentProject;
-    if (!cur) return;
-    if (!window.confirm(`Delete project “${cur.name}”? This cannot be undone.`)) return;
-    await api.deleteProject(cur.id);
+  // Naming, renaming and deleting all happen on the cards in the project
+  // browser now — a card shows what a project actually is, which a native
+  // prompt asking about a bare name cannot.
+  function browseProjects(create = false) {
+    studio.projectBrowserCreate = create;
+    studio.projectBrowserOpen = true;
   }
 </script>
 
@@ -100,9 +89,8 @@
     </button>
     {#if open === "project"}
       <div class="items">
-        <button onclick={() => run(() => void newProject())}>New project…</button>
-        <button onclick={() => run(() => void renameCurrent())} disabled={!studio.currentProject}>Rename current…</button>
-        <button class="danger-text" onclick={() => run(() => void deleteCurrent())} disabled={!studio.currentProject}>Delete current…</button>
+        <button onclick={() => run(() => browseProjects(true))}>New project…</button>
+        <button onclick={() => run(() => browseProjects())}>Browse projects…</button>
         {#if studio.projects.length}
           <div class="sep"></div>
           <div class="label">Open</div>
@@ -257,9 +245,6 @@
   .items button:hover:not(:disabled) {
     background: var(--accent);
     color: white;
-  }
-  .items .danger-text {
-    color: var(--danger);
   }
   .check {
     display: inline-block;

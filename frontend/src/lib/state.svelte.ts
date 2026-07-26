@@ -15,6 +15,7 @@ import type {
   Stats,
   VersionT,
 } from "./types";
+import type { ProjectSummary } from "./generated/contracts";
 
 // Single runes-based store shared across the app.
 class Studio {
@@ -28,8 +29,10 @@ class Studio {
   backend = $state("…");
 
   // projects
-  projects = $state<{ id: string; name: string }[]>([]);
+  projects = $state<ProjectSummary[]>([]);
   currentProject = $state<{ id: string; name: string } | null>(null);
+  projectBrowserOpen = $state(false);
+  projectBrowserCreate = $state(false); // open the browser straight into "name it"
 
   // path finding
   pfms = $state<PfmInfo[]>([]);

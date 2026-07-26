@@ -21,8 +21,10 @@ export function currentGeneration() {
   return projectGeneration;
 }
 
-export function reportBootError(error: unknown) {
+/** Report a failed project load and hand the message back for the UI to show. */
+export function reportBootError(error: unknown, context = "Boot error") {
   studio.processing = false;
-  reportError("Boot error", error);
+  const text = reportError(context, error);
   console.error(error);
+  return text;
 }

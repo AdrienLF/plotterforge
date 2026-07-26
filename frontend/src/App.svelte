@@ -25,6 +25,7 @@
   import PlotterPanel from "./components/panels/PlotterPanel.svelte";
   import VersionsPanel from "./components/panels/VersionsPanel.svelte";
   import Tour from "./components/Tour.svelte";
+  import ProjectBrowser from "./components/ProjectBrowser.svelte";
 
   let viewport = $state<Viewport>();
   let fileInput: HTMLInputElement;
@@ -149,6 +150,16 @@
 </div>
 
 <LayerStylePanel />
+
+{#if studio.projectBrowserOpen}
+  <ProjectBrowser
+    startCreating={studio.projectBrowserCreate}
+    onClose={() => {
+      studio.projectBrowserOpen = false;
+      studio.projectBrowserCreate = false;
+    }}
+  />
+{/if}
 
 {#if studio.penChange}
   <div class="modal-backdrop">

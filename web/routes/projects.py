@@ -8,9 +8,10 @@ provides the pattern for extracting composition and plotter routes next.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, send_file
 
 from web.contracts import CurrentProject, ProjectPayload
 
@@ -22,6 +23,7 @@ class ProjectRouteDeps:
     project_public: Callable[[Any], CurrentProject]
     transition_blocked: Callable[[], Any]
     switch_project: Callable[[str], Any]
+    thumbnail: Callable[[Any], Path | None]
 
 
 def create_project_routes(deps: ProjectRouteDeps) -> Blueprint:
@@ -92,5 +94,29 @@ def create_project_routes(deps: ProjectRouteDeps) -> Blueprint:
                 )
                 deps.switch_project(next_id)
             return jsonify(ok=True, **payload())
+
+    @routes.get("/api/projects/<pid>/thumbnail")
+    def project_thumbnail(pid):
+        """A rendered preview of the project's page, for the browser grid.
+
+        Answers for any project on disk, not just the open one — that is the
+        point of a browser. The open project is served from memory, which can
+        be a mutation or two ahead of its manifest.
+        """
+        if pid == session.project.id:
+            project = session.project
+        elif (store.PROJECTS_DIR / pid / "project.json").exists():
+            project = store.Project.load(pid)
+        else:
+            return jsonify(error="Unknown project"), 404
+        path = deps.thumbnail(project)
+        if path is None:
+            # Nothing plottable yet. 204 rather than a placeholder image so the
+            # client can draw its own empty state at the right size.
+            return "", 204
+        response = send_file(path, mimetype="image/png")
+        # Cards cache-bust with ?v=<mtime>, so a hit can be held a good while.
+        response.headers["Cache-Control"] = "private, max-age=3600"
+        return response
 
     return routes

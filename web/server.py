@@ -22,7 +22,7 @@ from web.routes.projects import ProjectRouteDeps, create_project_routes
 from web.routes.segmentation import (
     SegmentationRouteDeps, create_segmentation_routes,
 )
-from web.services import pathfinding
+from web.services import pathfinding, thumbnails
 from web.session import SESSION
 
 from plotter import cache as paths_cache, grbl as _grbl, paths as _paths
@@ -237,6 +237,8 @@ for _custom_shape in _shape_library.load_all():
 
 def _project_public(p) -> CurrentProject:
     has_image = bool(p.image_path and p.image_path.exists())
+    manifest = p.dir / 'project.json'
+    mtime = manifest.stat().st_mtime if manifest.exists() else 0.0
     image_w = image_h = 0
     if has_image:
         try:
@@ -249,6 +251,7 @@ def _project_public(p) -> CurrentProject:
     return {
         'id': p.id,
         'name': p.name,
+        'mtime': mtime,
         'image_name': p.image_name,
         'image_url': f'/api/source-image?v={int(time.time() * 1000)}' if has_image else None,
         'image_width': image_w,
@@ -757,6 +760,7 @@ project_routes = create_project_routes(
         project_public=_project_public,
         transition_blocked=_project_transition_blocked,
         switch_project=_switch_project,
+        thumbnail=thumbnails.ensure_thumbnail,
     )
 )
 

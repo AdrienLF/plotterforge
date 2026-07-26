@@ -21,10 +21,14 @@ Testing decisions:
 
 - **A1 [R]** New project: from a fresh app, "Project → New project…" with a name → it becomes current (●) and the canvas resets to empty.
 - **A2 [R]** Switch project: with two projects, opening the other from the dropdown loads its image/layers/pens and updates the title.
-- **A3 [R]** Rename project persists across reload.
-- **A4 [R]** Delete project: confirmation required; afterwards it's gone and another project is current.
+- **A3 [R]** *Superseded by A9 — renaming moved from the Project menu to the browser's cards.*
+- **A4 [R]** *Superseded by A10 — deleting moved from the Project menu to the browser's cards.*
 - **A5 [R]** Persistence across restart: a project with image + layers reloads composition/pens/versions intact after the backend restarts.
 - **A6 [U]** First-run empty state: with no layer, primary actions (Regenerate selected layer, Plot, Export) are disabled and the empty canvas is discoverable.
+- **A7 [R]** Project browser: "Project → Browse projects…" grids every project on disk, marks the open one, renders a page thumbnail for projects with artwork and a placeholder tile for those without.
+- **A8 [R]** Project browser search and sort: the search box narrows the grid by name; the Recent/Name toggle reorders it.
+- **A9 [R]** Rename a project inline on its card; the new name persists across a reload.
+- **A10 [R]** Delete a project from its card: a confirmation step is required, and deleting the open project switches to another.
 
 ## Epic B — Image & SVG import
 
@@ -147,11 +151,18 @@ Testing decisions:
 
 ## Coverage status
 
-The Playwright suite contains 85 tests covering 74 of the 87 story IDs above. Data-driven C7/C8 cases account for multiple tests under a single story ID.
+The Playwright suite contains 112 tests in 21 spec files, covering 74 of the 91 story IDs above. Data-driven C7/C8 cases account for multiple tests under a single story ID.
+
+Ten story IDs appear in test names but are not written up above — **E9, E10, E11, E12, G6, G7, J6, N1, N2, O1**. They have tests; they are missing their story text, not their coverage.
+
+### Superseded stories
+
+- **A3 → A9** and **A4 → A10:** renaming and deleting moved from the Project menu's "…current" items to the project browser's cards. The behaviour is still covered, on the control that now performs it.
 
 ### Deferred stories
 
 - **A5:** Persistence across a backend restart, including composition, pens, and versions.
+- **K3, K8:** declared but untested, and not previously listed here.
 - **D1-D6:** SAM2 region creation, confinement, inversion, deletion, latency, and editing UX.
 - **F6:** Composition masks.
 - **F8:** Alignment toolbar behavior.

@@ -69,6 +69,14 @@ class ProjectsApiTest(unittest.TestCase):
         self.assertNotIn(aid, ids)
         self.assertIn(bid, ids)
 
+    def test_summaries_carry_a_modified_time(self):
+        # The project browser sorts and dates cards by this.
+        payload = self.client.post("/api/projects", json={"name": "Dated"}).get_json()
+
+        self.assertGreater(payload["current"]["mtime"], 0)
+        for summary in payload["projects"]:
+            self.assertGreater(summary["mtime"], 0)
+
     def test_open_unknown_project_404s(self):
         server._process_thread = AliveThread()
         self.assertEqual(self.client.post("/api/projects/nope/open").status_code, 404)

@@ -132,27 +132,41 @@ export async function switchProject(
   }
 }
 
+// The three entry points that can change which project is open return the
+// error message on failure and null on success. The project browser shows it
+// on the grid — a create/open/delete refused with 409 because a plot is
+// running is an answer to what the user just clicked, not background status.
+
 export async function newProject(name: string) {
   const generation = beginProjectGeneration();
   try {
     const payload = await jpost<ProjectPayload>("/api/projects", { name });
-    if (!isCurrentProject(generation)) return;
+    if (!isCurrentProject(generation)) return null;
     await switchProject(payload, generation);
+    return null;
   } catch (error) {
-    if (isCurrentProject(generation)) reportBootError(error);
+    if (!isCurrentProject(generation)) return null;
+    return reportBootError(error, "Could not create project");
   }
 }
 
 export async function openProject(id: string) {
-  if (id === studio.currentProject?.id) return;
+  if (id === studio.currentProject?.id) return null;
   const generation = beginProjectGeneration();
   try {
     const payload = await jpost<ProjectPayload>(`/api/projects/${id}/open`);
-    if (!isCurrentProject(generation)) return;
+    if (!isCurrentProject(generation)) return null;
     await switchProject(payload, generation);
+    return null;
   } catch (error) {
-    if (isCurrentProject(generation)) reportBootError(error);
+    if (!isCurrentProject(generation)) return null;
+    return reportBootError(error, "Could not open project");
   }
+}
+
+/** Re-read the project list, e.g. when the browser opens. */
+export async function refreshProjects() {
+  applyProject(await jget<ProjectPayload>("/api/projects"));
 }
 
 export async function renameProject(id: string, name: string) {
@@ -160,6 +174,10 @@ export async function renameProject(id: string, name: string) {
 }
 
 export async function deleteProject(id: string) {
+  // Deleting a project that is not open changes nothing about the current one,
+  // so only that case pays for a full reload. Rebooting unconditionally meant
+  // clearing away the user's in-progress work to delete something else.
+  const wasCurrent = id === studio.currentProject?.id;
   const generation = beginProjectGeneration();
   try {
     const payload = await jpost<ProjectPayload>(
@@ -167,9 +185,12 @@ export async function deleteProject(id: string) {
       undefined,
       "DELETE",
     );
-    if (!isCurrentProject(generation)) return;
-    await switchProject(payload, generation);
+    if (!isCurrentProject(generation)) return null;
+    if (wasCurrent) await switchProject(payload, generation);
+    else applyProject(payload);
+    return null;
   } catch (error) {
-    if (isCurrentProject(generation)) reportBootError(error);
+    if (!isCurrentProject(generation)) return null;
+    return reportBootError(error, "Could not delete project");
   }
 }
