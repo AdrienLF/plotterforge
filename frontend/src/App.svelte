@@ -20,6 +20,7 @@
   import GeneratePanel from "./components/panels/GeneratePanel.svelte";
   import CompositionPanel from "./components/panels/CompositionPanel.svelte";
   import LayerStylePanel from "./components/panels/LayerStylePanel.svelte";
+  import FieldPaintBar from "./components/FieldPaintBar.svelte";
   import DrawingAreaPanel from "./components/panels/DrawingAreaPanel.svelte";
   import PensPanel from "./components/panels/PensPanel.svelte";
   import PlotterPanel from "./components/panels/PlotterPanel.svelte";
@@ -150,6 +151,7 @@
 </div>
 
 <LayerStylePanel />
+<FieldPaintBar />
 
 {#if studio.projectBrowserOpen}
   <ProjectBrowser

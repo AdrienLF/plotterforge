@@ -2,7 +2,6 @@
   import { api } from "../../lib/api";
   import { studio } from "../../lib/state.svelte";
   import { pageToSource, type SourceRect } from "../../lib/viewportTransform";
-  import FieldPaintBar from "../FieldPaintBar.svelte";
 
   let {
     sourceRect,
@@ -14,10 +13,20 @@
     toPage: (event: PointerEvent) => { x: number; y: number };
   } = $props();
 
+  // The canvas lives here, under the page transform, so strokes land in image
+  // space. FieldPaintBar is mounted outside that subtree and reads it from the
+  // store; publishing it is what connects the two.
   let paintCanvas = $state<HTMLCanvasElement | null>(null);
   let paintInited = false;
   let paintingStroke = false;
   let lastPaint: { x: number; y: number } | null = null;
+
+  $effect(() => {
+    studio.fieldPaintCanvas = paintCanvas;
+    return () => {
+      studio.fieldPaintCanvas = null;
+    };
+  });
 
   $effect(() => {
     if (studio.fieldPaint && paintCanvas) {
@@ -87,20 +96,6 @@
     (event.currentTarget as HTMLElement).releasePointerCapture?.(event.pointerId);
   }
 
-  function clearPaint() {
-    if (!paintCanvas) return;
-    const context = paintCanvas.getContext("2d")!;
-    context.fillStyle = "#808080";
-    context.fillRect(0, 0, paintCanvas.width, paintCanvas.height);
-  }
-
-  async function savePaint() {
-    if (!paintCanvas || !studio.fieldPaint) return;
-    const name = studio.fieldPaint.name.trim() || "Field mask";
-    await api.createFieldMask(name, paintCanvas.toDataURL("image/png"));
-    studio.fieldPaint = null;
-  }
-
   function selectRegion(event: PointerEvent) {
     if (!studio.regionSelecting) return;
     event.preventDefault();
@@ -163,8 +158,6 @@
     role="presentation"
   ></div>
 {/if}
-
-<FieldPaintBar onClear={clearPaint} onSave={savePaint} onCancel={() => (studio.fieldPaint = null)} />
 
 <style>
   .source-frame {

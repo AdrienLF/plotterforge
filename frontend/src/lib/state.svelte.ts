@@ -88,6 +88,10 @@ class Studio {
   fieldMasks = $state<FieldMaskT[]>([]);
   // Field-mask painting mode (Viewport canvas overlay). null = not painting.
   fieldPaint = $state<null | { brush: number; value: number; name: string }>(null);
+  // The overlay owns the paint canvas, but the toolbar acting on it is mounted
+  // outside the viewport's transformed subtree (see FieldPaintBar), so they
+  // meet here rather than through props.
+  fieldPaintCanvas = $state<HTMLCanvasElement | null>(null);
   // Guided tutorial (Tour.svelte). null = inactive, else current step index.
   tourStep = $state<number | null>(null);
 

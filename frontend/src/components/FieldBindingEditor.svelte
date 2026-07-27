@@ -159,7 +159,7 @@
               {#if row.paint_id}
                 <div class="mask-manage">
                   <button type="button" title="Rename this mask" onclick={() => void renameMask(row.paint_id!)}>Rename</button>
-                  <button type="button" class="danger" title="Delete this mask from the project" onclick={() => void deleteMask(row.paint_id!)}>Delete</button>
+                  <button type="button" class="danger-text" title="Delete this mask from the project" onclick={() => void deleteMask(row.paint_id!)}>Delete</button>
                 </div>
               {/if}
             </div>
@@ -262,8 +262,8 @@
     font-size: 10px;
     padding: 2px 8px;
   }
-  .mask-manage .danger {
-    color: var(--danger, #e05555);
+  .mask-manage .danger-text {
+    color: var(--danger);
   }
   .shaping {
     border-top: 1px solid var(--line);

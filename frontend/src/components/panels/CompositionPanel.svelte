@@ -1,5 +1,6 @@
 <script lang="ts">
   import { api } from "../../lib/api";
+  import { describeLayerWorkflow } from "../../lib/layerWorkflow";
   import { anchorOffset, effectiveBounds } from "../../lib/sceneGeometry";
   import { reportError, studio } from "../../lib/state.svelte";
   import type { CompositionLayerT } from "../../lib/types";
@@ -16,32 +17,12 @@
   let rasterSourceBusy = $state(false);
 
   // Describe the workflow that owns this layer instead of labelling every kind
-  // as path finding. Empty generator layers already have a generator identity,
-  // even though they deliberately have no linework yet.
+  // as path finding. Pure, so its cases are covered in layerWorkflow.test.ts.
   function layerWorkflow(layer: CompositionLayerT) {
-    if (layer.kind === "generate") {
-      const generatorId = layer.source?.generator_id ?? "";
-      const name = studio.generators.find((g) => g.id === generatorId)?.name
-        || generatorId
-        || "Generator";
-      return {
-        name: `✦ ${name}`,
-        status: layer.source?.generated === false ? "empty" : "",
-      };
-    }
-    const pid = layer.pathfinding_style?.pfm_id;
-    const hasEffect = layer.kind === "pathfinding" && !!pid && !!layer.source?.pfm_id;
-    const name = studio.pfms.find((p) => p.id === pid)?.name ?? pid ?? "";
-    if (hasEffect) {
-      return { name, status: layer.pathfinding_style?.status ?? "" };
-    }
-    if (layer.kind === "raster" || layer.kind === "pathfinding") {
-      return { name: "no path finding", status: "" };
-    }
-    if (layer.source?.bridge === "cavalry") {
-      return { name: "Cavalry", status: "" };
-    }
-    return { name: "Vector artwork", status: "" };
+    return describeLayerWorkflow(layer, {
+      pfms: studio.pfms,
+      generators: studio.generators,
+    });
   }
   const selectedBounds = $derived(
     studio.selectedLayer ? effectiveBounds(studio.selectedLayer) : null,

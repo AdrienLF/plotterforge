@@ -1,16 +1,37 @@
 <script lang="ts">
   // Floating toolbar shown while painting a field mask on the Viewport canvas.
+  //
+  // Mounted at the top level next to the other floating panels, not inside the
+  // viewport: the pan/zoom transform on .stage creates a stacking context, and
+  // a bar rendered under it could neither be fixed to the window nor stack
+  // above the Path Finding panel — it ended up unreachable behind it.
+  // SourceOverlay publishes the canvas on the store so the two still meet.
+  import { api } from "../lib/api";
   import { studio } from "../lib/state.svelte";
 
-  let {
-    onClear,
-    onSave,
-    onCancel,
-  }: {
-    onClear: () => void;
-    onSave: () => void;
-    onCancel: () => void;
-  } = $props();
+  const NEUTRAL = "#808080";
+
+  function fill(canvas: HTMLCanvasElement) {
+    const context = canvas.getContext("2d")!;
+    context.fillStyle = NEUTRAL;
+    context.fillRect(0, 0, canvas.width, canvas.height);
+  }
+
+  function onClear() {
+    if (studio.fieldPaintCanvas) fill(studio.fieldPaintCanvas);
+  }
+
+  async function onSave() {
+    const canvas = studio.fieldPaintCanvas;
+    if (!canvas || !studio.fieldPaint) return;
+    const name = studio.fieldPaint.name.trim() || "Field mask";
+    await api.createFieldMask(name, canvas.toDataURL("image/png"));
+    studio.fieldPaint = null;
+  }
+
+  function onCancel() {
+    studio.fieldPaint = null;
+  }
 </script>
 
 {#if studio.fieldPaint}
@@ -35,7 +56,7 @@
     <input class="name" type="text" bind:value={studio.fieldPaint.name} placeholder="Mask name" />
     <button type="button" onclick={onClear}>Clear</button>
     <button type="button" onclick={onCancel}>Cancel</button>
-    <button type="button" class="primary" onclick={onSave}>Save</button>
+    <button type="button" class="primary" onclick={() => void onSave()}>Save</button>
   </div>
 {/if}
 
