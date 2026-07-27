@@ -17,7 +17,17 @@ import type { Page } from "@playwright/test";
 // live app, so they always show the current UI and branding. Not part of the
 // regular e2e suite — run explicitly with:
 //
-//   DOCS_CAPTURE=1 npx playwright test docs-capture
+//   DOCS_CAPTURE=1 \
+//   E2E_BACKEND_CMD="uv run --no-sync python -m web.server" \
+//   SAM2_CHECKPOINT="$HOME/.plotterforge/models/sam2.1_hiera_tiny.pt" \
+//   npx playwright test docs-capture
+//
+// The two env vars matter: the suite's default backend is a locked, runtime-only
+// uv environment with no Torch and no SAM2, and the isolated HOME has no
+// checkpoint. Capturing against it ships a manual whose status bar reads
+// "CPU · numpy" and whose panels carry a red "setup is incomplete" error —
+// telling every reader their install is broken. Running the project's own venv
+// with a real checkpoint shows the app as a set-up machine sees it.
 //
 // tutorial-source.png is a data asset (the tutorials' source image), not a
 // screenshot; it is never overwritten here.
@@ -46,7 +56,7 @@ async function clipAnchoredRight(page: Page, anchor: { x: number; y: number; wid
 }
 
 test("capture manual screenshots", async ({ page, request, baseURL }) => {
-  test.setTimeout(900_000);
+  test.setTimeout(1_800_000);
 
   // ── Project 1: compose / generate / plot / shape dither ────────────────────
   await freshProject(request, baseURL!, "Manual");
@@ -292,4 +302,34 @@ test("capture manual screenshots", async ({ page, request, baseURL }) => {
     path: shot("result"),
     clip: { x: 1440 - 1072, y: 60, width: 1072, height: 774 },
   });
+
+  // ── Project browser: every project captured above, as a grid ───────────────
+  // Last, so the grid is full and each card has real artwork to render.
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await gotoApp(page);
+  await page.getByRole("button", { name: "Project" }).click();
+  await page.getByRole("button", { name: "Browse projects…" }).click();
+  const browser = page.getByRole("dialog", { name: "Projects" });
+  await expect(browser).toBeVisible({ timeout: 10_000 });
+  // Thumbnails render on demand on the server, serialized behind one lock, so
+  // a cold grid takes a while. Shoot only once every tile has settled into
+  // either a decoded image or the placeholder.
+  const tiles = browser.locator(".card .tile");
+  await expect
+    .poll(
+      async () =>
+        tiles.evaluateAll((nodes) =>
+          nodes.every((node) => {
+            const image = node.querySelector("img");
+            return !image || (image as HTMLImageElement).naturalWidth > 0;
+          }),
+        ),
+      { timeout: 120_000, message: "project thumbnails render" },
+    )
+    .toBe(true);
+  // Hover a card so the figure shows the per-card rename/delete actions.
+  await browser.locator(".card").nth(1).hover();
+  await page.waitForTimeout(400);
+  // One row of cards, so crop away the empty grid below it.
+  await page.screenshot({ path: shot("project-browser"), clip: { x: 0, y: 0, width: 1280, height: 420 } });
 });

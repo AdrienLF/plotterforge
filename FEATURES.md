@@ -43,6 +43,8 @@ A running list of what this software does. One line each. Updated on every commi
 - **Transform** — Move and scale layers in the viewport with handles.
 - **Rotate, Fit & Fill** — Rotate any layer numerically, fit the whole layer inside the padded drawing area, or fill the area and let export/plot clip overflow at the page edge.
 - **Raster-layer path finding** — Generate strokes from an imported layer's own uncropped pixels; raster and paths share the same local transform and can be displayed separately or together.
+- **Explicit path-finding source** — ＋ Path finding never guesses which image to read: it lists the document's raster layers by preview and name alongside a new-import option, offers to import first when the document has none, and clones the chosen raster into the new layer. The API requires a valid source.
+- **Explicit generator layers** — ＋ Generator creates and selects an empty generator layer with restorable settings and opens the Generate step; layer cards offer only the editor their workflow owns (✦ for generators, ⚙ for path finding) and name what made each layer, flagging a generator layer as *empty* until it holds artwork.
 - **Crop & mask** — Rectangle crop and rect/pen masks per layer; crop-to-content.
 - **Occlusion** — Upper layers knock out lower layers along their actual mask/region outline (traced polygon), not just a bounding box.
 
@@ -63,6 +65,7 @@ A running list of what this software does. One line each. Updated on every commi
 ## Feedback & status
 - **Status bar** — Shows backend (GPU/CPU), current operation, progress bar, and plot elapsed/remaining/shape counts.
 - **Useful errors** — Failures show the actual message (e.g. "Layer pathfinding error: …") in red in the status bar, never a bare "Error"; full text on hover.
+- **Live path-finding progress** — A layer generation streams its stage and fraction (sampling / styling / distributing) over SSE while the request blocks, feeding the status bar and viewport overlay instead of sitting at 0%. Reported on the uncached `progress` channel, so a page opened after the run never replays a mid-run snapshot.
 
 ## Output & plotting
 - **Multi-layer SVG export** — mm-unit SVG with a viewBox; one Inkscape layer group per pen.
@@ -75,6 +78,9 @@ A running list of what this software does. One line each. Updated on every commi
 
 ## Engineering
 - **Performance profiling suite** — Deterministic CPU/MPS/CUDA/browser profiling with per-environment segmentation, named baselines, and warning-only trend reports that never fail CI (`tools/profile_suite.py`, see `docs/profiling.md`).
+- **Debug action recording** — Launching with `--debug` writes an LLM-readable action trace (`debug-actions-*.jsonl`) plus the correlated server log under `~/.plotterforge/logs/`: meaningful clicks, control changes, canvas gestures, shortcuts, API outcomes and request IDs, browser errors, and compact layer-state transitions. Off for a normal launch; never records bodies, image/SVG contents, imported filenames, or text-field values.
+- **Local-only by default** — The server binds `127.0.0.1`, accepts only localhost/loopback `Host` headers, and rejects state-changing browser requests whose `Origin` does not match. `PLOTTER_HOST`, `PLOTTER_TRUSTED_HOSTS` and `PLOTTER_ALLOWED_ORIGINS` open it deliberately for a LAN address or reverse proxy; originless requests stay accepted for Cavalry and the CLI.
+- **Generated manual screenshots** — `frontend/e2e/docs-capture.spec.ts` (opt-in, `DOCS_CAPTURE=1`) rebuilds every documented app state and rewrites `web/static/docs/img/*.png` from the live app; `tools/check_docs.py` checks the manual for broken links, missing anchors, absent alt text and stale generated reference output.
 
 ## Projects
 - **Project management** — Create, open, rename, delete projects; stored under `~/.plotterforge/`.

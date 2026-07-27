@@ -166,14 +166,24 @@
 
 <h2 id="generate">Generate — drawing without an image</h2>
 <p>
-  The <strong>Generate</strong> step makes procedural compositions. Pick a
-  generator, adjust, and it redraws live (toggle <em>auto-redraw</em> off for
-  heavy settings). The result becomes a normal composition layer.
+  The <strong>Generate</strong> step makes procedural compositions.
+  <strong>＋ Generator</strong> in the Layers panel adds an empty generator
+  layer, selects it, and opens this step; its card reads <em>empty</em> until
+  it holds artwork. Pick a generator, adjust, and it redraws live (toggle
+  <em>auto-redraw</em> off for heavy settings). <strong>✦ Generate</strong>
+  commits the drawing to that layer.
+</p>
+<p>
+  A generator layer keeps its generator and parameters: its <strong>✦</strong>
+  button in the Layers panel brings you back here with everything restored, so
+  a composition stays editable rather than becoming frozen linework. Pressing
+  ✦ Generate on a layer that already holds a drawing asks first, and can put
+  the new result on its own layer instead.
 </p>
 
 <figure>
-  <img src="img/generate-step.png" alt="The Generate step: generator parameters in the dock and a procedural drawing on the page.">
-  <figcaption>The Generate step: parameters on the right, the drawing updates as you drag. ✦ Generate commits it to a layer.</figcaption>
+  <img src="img/generate-step.png" alt="The Generate step: the target layer and generator selected at the top of the dock, tabbed parameters below, and the procedural drawing on the page.">
+  <figcaption>The Generate step. <em>Layer</em> at the top of the dock names which layer receives the drawing; the generator and its tabbed parameters follow. The page updates as you drag, and ✦ Generate commits the result.</figcaption>
 </figure>
 
 <table>

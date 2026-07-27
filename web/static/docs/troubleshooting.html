@@ -34,9 +34,12 @@
 <table>
   <tr><th>Symptom</th><th>Likely cause</th><th>Action</th></tr>
   <tr><td>Empty output</td><td>The source is nearly white, Ignore White removed every candidate, a Region is empty, or scale/threshold settings suppress all marks.</td><td>Switch Display to Both, Region to Whole image, Brightness/Contrast to 1, and restore the module defaults. Confirm a draft appears before reintroducing the Region.</td></tr>
-  <tr><td>Dense or slow output</td><td>Point density, Shape Dither columns, curve steps, growth iterations or a composite multiplied the geometry.</td><td>Cancel, halve the controlling density, cap point counts, or reduce columns. Draft on a thicker Pen width, then restore the measured pen before the final render.</td></tr>
+  <tr><td>Dense or slow output</td><td>Point density, Shape Dither columns, curve steps, growth iterations or a composite multiplied the geometry.</td><td>Let the run finish—path finding cannot be interrupted—then halve the controlling density, cap point counts, or reduce columns. Draft on a thicker Pen width, then restore the measured pen before the final render.</td></tr>
   <tr><td>Layer says stale</td><td>A parameter changed after the last final render, or the visible result is only a live draft.</td><td>Click <em>Apply / Regenerate</em>. A final result says <em>clean</em>; drafts intentionally remain stale.</td></tr>
+  <tr><td>＋ Path finding has nothing to read</td><td>Path finding always reads a raster layer, and this document has none.</td><td>Accept the offer to import an image, or import one first and pick it from the source list. Path finding clones the raster you choose, leaving the original layer untouched.</td></tr>
   <tr><td>Changing generator does nothing</td><td>Generator switching never overwrites automatically.</td><td>Press <strong>✦ Generate</strong>. If the selected layer already contains generation, choose New layer or explicitly confirm overwrite.</td></tr>
+  <tr><td>New generator layer looks blank</td><td><strong>＋ Generator</strong> creates an empty layer to generate into; its card says <em>empty</em>.</td><td>Choose a generator in the Generate step and press <strong>✦ Generate</strong>. Reopen its settings any time with the layer's <strong>✦</strong>.</td></tr>
+  <tr><td>A dense render seems frozen</td><td>Path finding runs inside its request, so the app stays on one long operation and the ■ Stop button does not apply to it.</td><td>Read the stage and percentage in the status bar—sampling, styling, distributing—to confirm it is alive. It cannot be cancelled once started, so reduce density before committing to a heavy run.</td></tr>
   <tr><td>Custom style is missing</td><td>The Cavalry package or uploaded shape is not installed in this PlotterForge workspace.</td><td>Rebake or upload it, then reopen the style picker. Existing cached layer geometry remains exportable even when its custom generator is unavailable.</td></tr>
 </table>
 
@@ -70,7 +73,7 @@
   <tr><td>Stop / Resume lands incorrectly</td><td>The paper moved, the machine lost its origin, or auto-rotation/setup changed after stopping.</td><td>Do not resume onto valuable paper. Re-establish the exact sheet and origin first; otherwise discard the checkpoint and restart.</td></tr>
 </table>
 
-<h2>Collect diagnostics</h2>
+<h2 id="diagnostics">Collect diagnostics</h2>
 <p>Useful diagnostics are specific and reproducible. Before reporting a problem, collect:</p>
 <ul>
   <li>The exact red status-bar message—hover to read the full text.</li>
@@ -80,6 +83,15 @@
   <li>For startup/setup failures, the final terminal lines from the platform setup or launcher.</li>
 </ul>
 <p>Remove private artwork if needed, but do not paraphrase the error. A literal message plus a minimal project is far more useful than a large screenshot of the whole desktop.</p>
+
+<h3>Debug recording</h3>
+<p>When the problem is in the interface and will not reproduce on demand, start the launcher with its debug flag—<code>start-windows.bat --debug</code> or <code>./start-macos.command --debug</code>—and reproduce it once. Two files appear under <code>~/.plotterforge/logs/</code> (Windows: <code>%USERPROFILE%\.plotterforge\logs\</code>):</p>
+<table>
+  <tr><th>File</th><th>Contains</th></tr>
+  <tr><td><code>debug-actions-*.jsonl</code></td><td>Clicks, control changes, canvas gestures, shortcuts, API outcomes and request IDs, browser errors, and compact layer-state transitions, in order.</td></tr>
+  <tr><td><code>plotter.log</code></td><td>The matching server and worker operations, correlated by request ID.</td></tr>
+</table>
+<p>Recording is off for a normal launch. It never stores request or response bodies, image or SVG contents, imported filenames, or text-field values; file inputs keep only media type, byte size and extension. The trace still shows the shape of your workflow and your project and layer IDs, so read it before sending it on.</p>
 
 <footer>Return to <a href="plot.html">Pens, paper &amp; plotting</a> or rehearse a controlled job in the <a href="tutorials.html">flagship tutorials</a>.</footer>
 

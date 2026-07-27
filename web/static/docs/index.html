@@ -67,17 +67,29 @@
   <tr><td>Move or resize a layer</td><td>Drag it or its corner handles. Edges snap to the page and other layers; the toolbar's align buttons place it precisely.</td></tr>
   <tr><td>Rotate / Fit / Fill</td><td>Use <em>Rotate °</em> in Layers, or <em>Area → Fit / Fill</em> to centre the whole layer or cover the padded drawing area.</td></tr>
   <tr><td>Nudge placement</td><td>The X/Y readout in the toolbar shows the plot placement in mm.</td></tr>
-  <tr><td>Stop anything</td><td>The red ■ on the rail halts processing or plotting.</td></tr>
+  <tr><td>Stop the plotter</td><td>The red ■ on the rail halts a running plot; it is enabled only while plotting. A path-finding run cannot be interrupted — watch its stage and percentage in the status bar and draft at a lower density first.</td></tr>
   <tr><td>Undo</td><td><kbd>⌘Z</kbd> / <kbd>Ctrl+Z</kbd> (or Edit → Undo) restores the composition after a layer delete or an unwanted regenerate — up to ten steps back.</td></tr>
 </table>
 
 <h2>Projects & versions</h2>
 <p>
   Everything lives in a <strong>project</strong>: the source image, layers,
-  regions, painted field masks, pen sets and settings. The <em>Project</em>
-  menu creates, renames, opens and deletes them; the current project autosaves
-  as you work.
+  regions, painted field masks, pen sets and settings. The current project
+  autosaves as you work.
 </p>
+<p>
+  <em>Project → Browse projects…</em> opens the whole workspace as a grid.
+  Each card is the project's own page, rendered — so you recognise a drawing
+  instead of guessing from its name — with the name and when you last touched
+  it. Click a card to open it, ✕ to delete it (behind a confirmation on that
+  card), 🖊 to rename it in place. Search by name, and sort by
+  <em>Recent</em> or <em>Name</em>. <em>Project → New project…</em> opens the
+  same grid already asking for a name.
+</p>
+<figure>
+  <img src="img/project-browser.png" alt="The Projects grid: cards rendering each project&rsquo;s page with its name and last-modified time, one empty project showing a placeholder tile, plus search, Recent/Name sort and a New project button.">
+  <figcaption>The project browser. Cards render the actual page, so a workspace full of experiments stays recognisable; the open project is marked with a dot.</figcaption>
+</figure>
 <p>
   The <strong>Versions</strong> panel is your contact sheet: after a result you
   like, type a name and <strong>＋ Save</strong>. Each version snapshots the

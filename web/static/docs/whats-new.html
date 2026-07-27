@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="description" content="Review PlotterForge workflow changes from July 2026, including raster layers, Shape Dither, EXIF handling, and documentation compatibility.">
+<meta name="description" content="Review PlotterForge workflow changes from July 2026, including the project browser, explicit layer sources, raster layers, Shape Dither, and EXIF handling.">
 <title>What’s new · PlotterForge Manual</title>
 <link rel="stylesheet" href="docs.css">
 <script src="docs.js" defer></script>
@@ -15,11 +15,35 @@
 
 <header class="hero">
   <div class="kicker">PlotterForge · July 2026</div>
-  <h1>A more physical image workflow</h1>
-  <p class="lede">Recent changes make imported photographs behave like real composition objects and add a new symbol-based path-finding language. This page explains what changed, not every commit.</p>
+  <h1>What changed this month</h1>
+  <p class="lede">Recent changes make imported photographs behave like real composition objects, say out loud what each layer is made of and which image it reads, and add a new symbol-based path-finding language. This page explains what changed, not every commit.</p>
 </header>
 
-<h2>Transformable raster layers</h2>
+<h2>Late July · a workspace you can see</h2>
+
+<h3>The project browser</h3>
+<p><em>Project → Browse projects…</em> replaces a dropdown of names with a grid of cards, each rendering the project's own page. Rename and delete now happen on the card they act on, instead of through browser prompts. Search by name, sort by Recent or Name, and open a project with one click. Thumbnails render on demand and are cached per artwork, so renaming a project never costs a re-render.</p>
+<figure>
+  <img src="img/project-browser.png" alt="The Projects grid: cards rendering each project&rsquo;s page with its name and last-modified time, one empty project showing a placeholder tile, plus search, Recent/Name sort and a New project button.">
+  <figcaption>Every project in the workspace, shown as what it actually draws.</figcaption>
+</figure>
+
+<h3>Path finding asks which image it reads</h3>
+<p><strong>＋ Path finding</strong> used to guess a raster — ambiguous with several images open, and invalid with none. It now presents the available raster layers by preview and name, offers to import a new one instead, and offers to import first if the document has no raster at all. Choosing an existing raster clones it into a vector-only path-finding layer, leaving the original untouched; importing adds one layer that is its own source.</p>
+
+<h3>Generator layers are real layers</h3>
+<p><strong>＋ Generator</strong> creates an empty, selected generator layer rather than just clearing the selection, and a generator layer reopens its own settings with <strong>✦</strong> — path-finding layers keep <strong>⚙</strong>. Each layer card names the workflow that made it and flags a generator layer as <em>empty</em> until it holds artwork.</p>
+
+<h3>Live progress during a long render</h3>
+<p>A dense path-finding run reports its stage and progress while it works — sampling, styling, distributing — in the status bar and the viewport overlay, instead of sitting at 0% until the result lands. It shows you the run is alive and roughly where it is; it does not make the run interruptible, so a heavy render still has to finish. Draft at a lower density before committing to one.</p>
+
+<h3>Debug recording for hard-to-reproduce problems</h3>
+<p>Starting the launcher with <code>--debug</code> writes an action trace and a correlated server log under <code>~/.plotterforge/logs/</code>, meant to be handed to whoever is diagnosing the problem. It is off for a normal launch and never records field values, filenames, or image and SVG contents. See <a href="troubleshooting.html#diagnostics">Collect diagnostics</a>.</p>
+
+<h2>Mid July · a more physical image workflow</h2>
+
+
+<h3>Transformable raster layers</h3>
 <p>Importing a PNG, JPEG, BMP, TIFF or WebP now creates a selected raster layer. The complete image is fitted into the drawing area without cropping, and it owns the pixels used by its Path Finding settings.</p>
 <ul>
   <li>Move, scale and rotate the image independently.</li>
@@ -29,7 +53,7 @@
   <li>Off-page overflow remains visible while composing, then clips to the page for SVG export and plotting.</li>
 </ul>
 
-<h2>Shape Dither</h2>
+<h3>Shape Dither</h3>
 <p>Shape Dither quantizes image tone into a grid of symbols. Built-in circles, squares, stars, triangles, crosses and rounded squares can change scale with tone and rotate to the local image gradient in 90° steps.</p>
 <ul>
   <li>Two to 32 tone levels, with optional Floyd–Steinberg error diffusion.</li>
@@ -39,12 +63,13 @@
   <li>Cavalry baking for up to 32 real vector states with optional source colours.</li>
 </ul>
 
-<h2>EXIF orientation</h2>
+<h3>EXIF orientation</h3>
 <p>Phone and camera orientation is now baked into imported pixels. The browser preview, layer box, path-finding raster and saved project all see the same width, height and aspect ratio instead of relying on different interpretations of EXIF orientation.</p>
 
 <h2>Compatibility notes</h2>
 <table>
   <tr><th>Existing work</th><th>What to expect</th></tr>
+  <tr><td>Projects made before the browser</td><td>Nothing to migrate. A project renders its card the first time you see it in the grid; one that has never been opened renders too, and one with no artwork yet shows a plain placeholder tile.</td></tr>
   <tr><td>Projects made before raster layers</td><td>Existing SVG/path-finding layers continue to load. Re-import the original photograph if you want independent raster transforms.</td></tr>
   <tr><td>Old rotated phone photos</td><td>Re-import from the original file to bake EXIF orientation and rebuild the correct layer bounds.</td></tr>
   <tr><td>Custom tessellations</td><td>Unchanged. They remain in the Tessellation family and retain their stable IDs.</td></tr>
@@ -53,7 +78,7 @@
 </table>
 
 <h2>Documentation version</h2>
-<p>This manual describes the built-in registry and interface current on <strong>15 July 2026</strong>. The navigation header displays <em>July 2026</em>; the generated <a href="reference.html">PFM reference</a> is checked directly against the engine.</p>
+<p>This manual describes the built-in registry and interface current on <strong>27 July 2026</strong>. The navigation header displays <em>July 2026</em>; the generated <a href="reference.html">PFM reference</a> is checked directly against the engine, and the screenshots are captured from the running app.</p>
 
 <footer>Start with the <a href="tutorials.html">updated tutorials</a> or review <a href="troubleshooting.html">Troubleshooting</a> before the next physical plot.</footer>
 

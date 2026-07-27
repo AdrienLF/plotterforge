@@ -12,7 +12,7 @@
     { href: "plot.html", title: "Pens, paper & plotting", section: "Plot", summary: "Drawing sets, machine setup, estimates and resumable jobs.", keywords: "plotter pen paper serial speed resume" },
     { href: "troubleshooting.html", title: "Troubleshooting", section: "Plot", summary: "Symptom-led recovery, calibration and safe diagnostics.", keywords: "error slow empty sam gpu serial jam" },
     { href: "tessellations.html", title: "Cavalry tessellations", section: "Extend", summary: "Bake reusable tone-responsive patterns in Cavalry.", keywords: "bridge bake lattice custom" },
-    { href: "whats-new.html", title: "What’s new", section: "Extend", summary: "Recent workflow changes and compatibility notes.", keywords: "release changes migration exif raster shape dither" },
+    { href: "whats-new.html", title: "What’s new", section: "Extend", summary: "Recent workflow changes and compatibility notes.", keywords: "release changes migration project browser exif raster shape dither" },
   ];
   window.PLOTTER_DOCS_PAGES = pages;
 

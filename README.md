@@ -43,7 +43,8 @@ needed them to work for my own art. So: AI-written, human-hammered.
   plotting with a safe Stop/Resume, or a multi-layer millimetre SVG for Inkscape,
   vpype, or your plotter's own software.
 - **Versioned projects.** Immutable snapshots with thumbnails, kept under
-  `~/.plotterforge/`.
+  `~/.plotterforge/`, and a project browser that shows the whole workspace as a
+  grid of rendered pages rather than a list of names.
 - **GPU when you have one.** PyTorch acceleration (CUDA on Windows, MPS on Apple
   Silicon) for the sampling-heavy styles, with a CPU fallback that just works.
 - **Cavalry bridges.** Stream SVG frames live from Cavalry, or bake a Cavalry
@@ -260,7 +261,20 @@ uv run --no-sync python tools/build_docs_reference.py
 
 # Check the manual for broken links and stale screenshots
 uv run --no-sync python tools/check_docs.py
+
+# Retake every manual screenshot from the live app (opt-in)
+cd frontend && DOCS_CAPTURE=1 \
+  E2E_BACKEND_CMD="uv run --no-sync python -m web.server" \
+  SAM2_CHECKPOINT="$HOME/.plotterforge/models/sam2.1_hiera_tiny.pt" \
+  npx playwright test docs-capture
 ```
+
+`docs-capture.spec.ts` rebuilds each documented app state and rewrites
+`web/static/docs/img/*.png`, so the manual's screenshots always show the
+current UI. Rerun it after a change that alters what those states look like.
+Keep the two env vars: the e2e suite's default backend has no Torch, SAM2, or
+checkpoint, so capturing against it bakes a `CPU · numpy` badge and a red
+"setup is incomplete" error into the manual.
 
 The deterministic CPU/MPS/CUDA/browser profiling suite is documented in
 [docs/profiling.md](docs/profiling.md); CI publishes a performance profile on

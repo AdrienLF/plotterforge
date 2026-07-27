@@ -24,15 +24,16 @@
 </header>
 
 <figure>
-  <img src="img/composition.png" alt="The current Compose step with a Spokes and Circles poster selected above a source-image layer, plus placement, rotation, Fit, Fill, crop and mask controls.">
-  <figcaption>The Layers panel drives everything: visibility, order, rename, duplicate, per-layer path-finding settings (⚙), occlusion, and exact placement.</figcaption>
+  <img src="img/composition.png" alt="The Compose step with a Spokes and Circles generator layer selected above a source-image layer; each card shows a page-shaped preview, what made the layer, and its placement, rotation, Fit and Fill controls.">
+  <figcaption>The Layers panel drives everything: visibility, order, rename, duplicate, occlusion, exact placement, and the settings that made each layer — ✦ for the generator layer here, ⚙ for path finding.</figcaption>
 </figure>
 
 <h2>The Layers panel</h2>
 <ul>
-  <li><strong>Import / ＋ Path finding / ＋ Generator / ＋ Cavalry</strong> — raster images, image-driven strokes, procedural drawings, or a live bridge (below). Path finding asks which existing raster layer to clone, and also offers to import a new one.</li>
+  <li><strong>Import / ＋ Path finding / ＋ Generator / ＋ Cavalry</strong> — raster images, image-driven strokes, procedural drawings, or a live bridge (below). Path finding asks which existing raster layer to clone, and also offers to import a new one; <strong>＋ Generator</strong> adds an empty generator layer and opens the Generate step to fill it.</li>
   <li><strong>Checkbox</strong> — visibility. Hidden layers are excluded from export and plot.</li>
-  <li><strong>⚙ / ✦</strong> — reopens a raster/path-finding layer's Path Finding settings or a generator layer's generating settings. Each workflow remembers its own parameters.</li>
+  <li><strong>⚙ / ✦</strong> — reopens a raster/path-finding layer's Path Finding settings, or takes a generator layer back to the Generate step with its own generator and parameters restored. Each layer only offers the editor that belongs to it.</li>
+  <li><strong>The ⤷ line</strong> under each name says what made the layer: the path-finding module with its <em>clean</em> / <em>stale</em> badge, the generator (marked <em>empty</em> until you press ✦ Generate), <em>Cavalry</em>, or <em>Vector artwork</em>. A layer you have not styled yet reads <em>no path finding</em>.</li>
   <li><strong>↑ ↓</strong> — stacking order. Later/upper layers draw on top and can occlude below.</li>
   <li><strong>⧉ / ×</strong> — duplicate / delete. The name field renames. Deleted something good? <kbd>⌘Z</kbd> / <em>Edit → Undo</em> brings the whole composition back (also after an unwanted regenerate).</li>
   <li><strong>Display</strong> — show a layer as its source raster, its strokes, or both, while you compose.</li>
